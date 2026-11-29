@@ -476,6 +476,7 @@ export const BookPage: React.FC = () => {
       estimatedTotalMin: serverCreatedBooking?.estimatedTotalMin ?? estimatedTotalMin,
       estimatedTotalMax: serverCreatedBooking?.estimatedTotalMax ?? estimatedTotalMax,
       finalTotal: serverCreatedBooking?.finalTotal ?? serverQuote?.estimatedTotal,
+      statusHistory: serverCreatedBooking?.statusHistory,
       paymentMethod,
       warrantyDays: selectedTech.warrantyPeriodDays
     });

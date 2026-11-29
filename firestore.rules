@@ -164,6 +164,22 @@ service cloud.firestore {
       allow delete: if isValidId(logId);
     }
 
+    match /bookingStatusHistory/{entryId} {
+      allow read: if true;
+      allow create: if isValidId(entryId)
+        && request.resource.data.keys().hasAll(['id', 'bookingId', 'toStatus', 'actorId', 'actorRole', 'timestamp'])
+        && request.resource.data.id is string
+        && request.resource.data.bookingId is string
+        && request.resource.data.toStatus is string
+        && request.resource.data.toStatus.size() <= 30
+        && request.resource.data.actorId is string
+        && request.resource.data.actorId.size() <= 128
+        && request.resource.data.actorRole in ['CUSTOMER', 'TECHNICIAN', 'ADMIN', 'SYSTEM']
+        && request.resource.data.timestamp is string
+        && request.resource.data.timestamp.size() <= 50;
+      allow update, delete: if false;
+    }
+
     match /test/{docId} {
       allow read: if true;
       allow write: if isValidId(docId);

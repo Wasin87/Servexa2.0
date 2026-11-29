@@ -283,6 +283,7 @@ export const AdminDashboard: React.FC = () => {
   // Dispute Resolution State
   const [activeReportId, setActiveReportId] = useState<string | null>(null);
   const [resolutionInput, setResolutionInput] = useState('');
+  const [resolutionOutcome, setResolutionOutcome] = useState<'COMPLETED' | 'CANCELLED' | 'DISPUTED'>('COMPLETED');
 
   // Warranty Admin Note State
   const [warrantyNotes, setWarrantyNotes] = useState<Record<string, string>>({});
@@ -502,9 +503,10 @@ export const AdminDashboard: React.FC = () => {
 
   const handleResolveReportSubmit = (reportId: string) => {
     if (!resolutionInput.trim()) return;
-    resolveReport(reportId, resolutionInput.trim());
+    resolveReport(reportId, resolutionInput.trim(), resolutionOutcome);
     setActiveReportId(null);
     setResolutionInput('');
+    setResolutionOutcome('COMPLETED');
   };
 
   const handleApproveWarranty = (claim: WarrantyClaim) => {
@@ -1165,20 +1167,43 @@ export const AdminDashboard: React.FC = () => {
                   "{rep.description}"
                 </div>
 
-                {rep.adminResolution ? (
-                  <div className="p-3 rounded-2xl bg-emerald-500/10 border border-emerald-500/30 text-xs text-emerald-700 dark:text-emerald-300 font-bold">
-                    ✅ {isBangla ? 'নিষ্পত্তি নোট:' : 'Resolution Note:'} {rep.adminResolution}
+                {rep.evidenceUrls && rep.evidenceUrls.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-[11px] font-bold text-zinc-500">
+                      {isBangla ? 'সংযুক্ত প্রমাণ:' : 'Evidence:'}
+                    </span>
+                    {rep.evidenceUrls.map((url, idx) => (
+                      <a key={idx} href={url} target="_blank" rel="noreferrer" className="w-14 h-14 rounded-xl overflow-hidden border border-orange-500/40 block">
+                        <img src={url} alt={`Dispute evidence ${idx + 1}`} className="w-full h-full object-cover" />
+                      </a>
+                    ))}
                   </div>
-                ) : (
-                  <div className="pt-2 flex justify-end">
+                )}
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
+                  <Link
+                    to={`/booking/${rep.bookingId}`}
+                    className="text-xs font-bold text-orange-600 dark:text-orange-400 hover:underline"
+                  >
+                    {isBangla ? 'পূর্ণ অডিট টাইমলাইন দেখুন →' : 'View Immutable Timeline →'}
+                  </Link>
+
+                  {rep.adminResolution ? (
+                    <div className="p-3 rounded-2xl bg-emerald-500/10 border border-emerald-500/30 text-xs text-emerald-700 dark:text-emerald-300 font-bold w-full">
+                      ✅ {isBangla ? 'নিষ্পত্তি নোট:' : 'Resolution Note:'} {rep.adminResolution}
+                    </div>
+                  ) : (
                     <button
-                      onClick={() => setActiveReportId(rep.id)}
+                      onClick={() => {
+                        setResolutionOutcome('COMPLETED');
+                        setActiveReportId(rep.id);
+                      }}
                       className="px-4 py-2 rounded-xl bg-orange-600 hover:bg-orange-500 text-white font-bold text-xs shadow-xs cursor-pointer"
                     >
                       {isBangla ? 'অভিযোগ সমাধান করুন' : 'Resolve Dispute'}
                     </button>
-                  </div>
-                )}
+                  )}
+                </div>
               </div>
             ))}
           </div>
@@ -1665,7 +1690,32 @@ export const AdminDashboard: React.FC = () => {
               </button>
             </div>
 
-            <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-3 text-xs">
+            <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-4 text-xs">
+              <div>
+                <label className="font-bold text-zinc-700 dark:text-zinc-300 block mb-1.5">
+                  {isBangla ? 'বুকিংয়ের পরবর্তী স্ট্যাটাস:' : 'Resulting Booking Status:'}
+                </label>
+                <div className="grid grid-cols-3 gap-2">
+                  {[
+                    { value: 'COMPLETED' as const, labelBn: 'সম্পন্ন (Completed)', labelEn: 'Mark Completed' },
+                    { value: 'CANCELLED' as const, labelBn: 'বাতিল (Cancelled)', labelEn: 'Cancel Booking' },
+                    { value: 'DISPUTED' as const, labelBn: 'ডিসপুট বহাল রাখুন', labelEn: 'Keep Disputed' },
+                  ].map((opt) => (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      onClick={() => setResolutionOutcome(opt.value)}
+                      className={`px-2.5 py-2 rounded-xl border font-bold text-[11px] cursor-pointer transition-colors ${
+                        resolutionOutcome === opt.value
+                          ? 'bg-orange-600 text-white border-orange-600'
+                          : 'bg-stone-50 dark:bg-zinc-800 border-zinc-200 dark:border-zinc-700 text-zinc-700 dark:text-zinc-300'
+                      }`}
+                    >
+                      {isBangla ? opt.labelBn : opt.labelEn}
+                    </button>
+                  ))}
+                </div>
+              </div>
               <div>
                 <label className="font-bold text-zinc-700 dark:text-zinc-300 block mb-1">
                   {isBangla ? 'অ্যাডমিন সিদ্ধান্ত ও সমঝোতা নোট:' : 'Admin Decision & Settlement Note:'}

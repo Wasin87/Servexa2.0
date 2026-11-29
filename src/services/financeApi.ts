@@ -221,11 +221,37 @@ export const createServerBooking = (payload: any) =>
     body: JSON.stringify(payload),
   });
 
-export const updateServerBookingStatus = (bookingId: string, status: string, noteEn?: string, noteBn?: string) =>
-  apiRequest(`/api/bookings/${encodeURIComponent(bookingId)}/status`, {
-    method: 'PATCH',
-    body: JSON.stringify({ status, noteEn, noteBn }),
-  });
+export const updateServerBookingStatus = (
+  bookingId: string,
+  status: string,
+  noteEn?: string,
+  noteBn?: string,
+  extra?: { reason?: string; evidenceNotes?: string; evidenceUrls?: string[] }
+) =>
+  apiRequest<{ success: boolean; status: string; historyEntry?: import('../types').StatusHistoryItem }>(
+    `/api/bookings/${encodeURIComponent(bookingId)}/status`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify({ status, noteEn, noteBn, ...extra }),
+    }
+  );
+
+export const submitServerBookingDispute = (
+  bookingId: string,
+  payload: { reason: string; evidenceNotes?: string; evidenceUrls?: string[] }
+) =>
+  apiRequest<{ success: boolean; status: string; historyEntry: import('../types').StatusHistoryItem }>(
+    `/api/bookings/${encodeURIComponent(bookingId)}/dispute`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }
+  );
+
+export const fetchServerBookingStatusHistory = (bookingId: string) =>
+  apiRequest<{ history: import('../types').StatusHistoryItem[] }>(
+    `/api/bookings/${encodeURIComponent(bookingId)}/status-history`
+  );
 
 export const fetchBookingFinanceDetails = (bookingId: string) =>
   apiRequest<{

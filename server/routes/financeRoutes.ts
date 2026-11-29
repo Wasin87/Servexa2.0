@@ -1381,6 +1381,24 @@ export function createFinanceRouter(): express.Router {
       const bookingNumber = `SRV-2026-${String(Math.floor(100000 + Math.random() * 900000)).slice(0, 6)}`;
       const now = new Date().toISOString();
 
+      const initialHistoryId = uid('hist');
+      const initialHistoryEntry = {
+        id: initialHistoryId,
+        status: 'REQUESTED',
+        fromStatus: null,
+        toStatus: 'REQUESTED',
+        actorId: customerId,
+        actorRole: 'CUSTOMER',
+        actorName: custRow?.name || body.customerName || req.auth!.name || 'Customer',
+        reason: 'Booking confirmed by customer',
+        evidenceNotes: '',
+        evidenceUrls: [],
+        timestamp: now,
+        noteEn: `Booking confirmed with immutable price snapshot v${quote.ruleVersion}.`,
+        noteBn: `গ্রাহক নিশ্চিতকৃত মূল্য স্ন্যাপশট (v${quote.ruleVersion}) সহ বুকিং সম্পন্ন করেছেন।`,
+        immutable: true,
+      };
+
       const fullBookingObj = {
         id: bookingId,
         bookingNumber,
@@ -1414,14 +1432,7 @@ export function createFinanceRouter(): express.Router {
         estimatedTotalMax: quote.estimatedTotal,
         finalTotal: quote.estimatedTotal,
         status: 'REQUESTED',
-        statusHistory: [
-          {
-            status: 'REQUESTED',
-            timestamp: now,
-            noteEn: `Booking confirmed with immutable price snapshot v${quote.ruleVersion}.`,
-            noteBn: `গ্রাহক নিশ্চিতকৃত মূল্য স্ন্যাপশট (v${quote.ruleVersion}) সহ বুকিং সম্পন্ন করেছেন।`,
-          },
-        ],
+        statusHistory: [initialHistoryEntry],
         paymentStatus: 'PENDING',
         paymentMethod,
         warrantyDays: Number(body.warrantyDays || 14),
@@ -1521,6 +1532,27 @@ export function createFinanceRouter(): express.Router {
           quote.pricingRuleId || null,
           now
         );
+
+        db.prepare(`
+          INSERT INTO status_history (
+            id, booking_id, from_status, to_status, actor_id, actor_role, actor_name,
+            reason, evidence_notes, evidence_json, note_en, note_bn, timestamp
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(
+          initialHistoryId,
+          bookingId,
+          null,
+          'REQUESTED',
+          customerId,
+          'CUSTOMER',
+          initialHistoryEntry.actorName,
+          initialHistoryEntry.reason,
+          '',
+          '[]',
+          initialHistoryEntry.noteEn,
+          initialHistoryEntry.noteBn,
+          now
+        );
       })();
 
       const savedSnapshot = db.prepare('SELECT * FROM booking_price_snapshots WHERE id = ?').get(snapshotId);
@@ -1594,7 +1626,7 @@ export function createFinanceRouter(): express.Router {
   router.patch('/bookings/:id/status', requireAuth, (req: AuthenticatedRequest, res) => {
     try {
       const db = getDb();
-      const { status, noteEn, noteBn } = req.body || {};
+      const { status, noteEn, noteBn, reason, evidenceNotes, evidenceUrls } = req.body || {};
       const booking = db.prepare('SELECT * FROM bookings WHERE id = ?').get(req.params.id) as any;
       if (!booking) return res.status(404).json({ error: 'Booking not found.' });
 
@@ -1607,7 +1639,48 @@ export function createFinanceRouter(): express.Router {
       const validStatuses = ['REQUESTED', 'ACCEPTED', 'ON_THE_WAY', 'ARRIVED', 'IN_PROGRESS', 'COMPLETED', 'CANCELLED', 'DISPUTED'];
       if (!validStatuses.includes(status)) return res.status(400).json({ error: 'Invalid booking status.' });
 
+      const fromStatus = String(booking.status || 'REQUESTED');
+      if (fromStatus === 'COMPLETED' && status === 'CANCELLED') {
+        return res.status(400).json({ error: 'Completed bookings cannot be cancelled. Raise a dispute instead.' });
+      }
+      if (fromStatus === 'CANCELLED' && status !== 'DISPUTED' && status !== 'CANCELLED' && req.auth!.role !== 'ADMIN') {
+        return res.status(400).json({ error: 'Cancelled bookings cannot transition back to active states.' });
+      }
+
+      const cleanReason = String(reason || '').trim().slice(0, 500);
+      const cleanEvidenceNotes = String(evidenceNotes || '').trim().slice(0, 1500);
+      const safeEvidenceUrls = Array.isArray(evidenceUrls)
+        ? evidenceUrls.filter((u: any) => typeof u === 'string' && u.trim().length > 0).slice(0, 5)
+        : [];
+
+      if ((status === 'CANCELLED' || status === 'DISPUTED') && !cleanReason && !String(noteEn || '').trim()) {
+        return res.status(400).json({ error: `A reason is required when transitioning booking to ${status}.` });
+      }
+
       const now = new Date().toISOString();
+      const actorId = req.auth!.sub;
+      const actorRole = req.auth!.role;
+      const actorName = req.auth!.name || actorRole;
+      const effectiveReason = cleanReason || String(noteEn || '').trim() || `Transitioned to ${status}`;
+      const historyId = uid('hist');
+
+      const historyEntry = {
+        id: historyId,
+        status,
+        fromStatus,
+        toStatus: status,
+        actorId,
+        actorRole,
+        actorName,
+        reason: effectiveReason,
+        ...(cleanEvidenceNotes ? { evidenceNotes: cleanEvidenceNotes } : {}),
+        ...(safeEvidenceUrls.length > 0 ? { evidenceUrls: safeEvidenceUrls } : {}),
+        timestamp: now,
+        noteEn: noteEn || `${status} — ${effectiveReason}`,
+        noteBn: noteBn || `${status} — ${effectiveReason}`,
+        immutable: true,
+      };
+
       db.transaction(() => {
         let parsedJson: Record<string, any> = {};
         if (booking.booking_json) {
@@ -1619,14 +1692,59 @@ export function createFinanceRouter(): express.Router {
         }
         const nextHistory = [
           ...(Array.isArray(parsedJson.statusHistory) ? parsedJson.statusHistory : []),
-          { status, timestamp: now, noteEn: noteEn || status, noteBn: noteBn || status },
+          historyEntry,
         ];
-        const nextJson = { ...parsedJson, status, statusHistory: nextHistory, updatedAt: now };
+        const extraLifecycleFields: Record<string, any> =
+          status === 'CANCELLED'
+            ? {
+                cancelledBy: actorRole,
+                cancellationReason: effectiveReason,
+                cancelledAt: now,
+              }
+            : status === 'DISPUTED'
+              ? {
+                  disputedBy: actorRole,
+                  disputeReason: effectiveReason,
+                  ...(cleanEvidenceNotes ? { disputeNotes: cleanEvidenceNotes } : {}),
+                  ...(safeEvidenceUrls.length > 0 ? { disputeEvidenceUrls: safeEvidenceUrls } : {}),
+                  disputedAt: now,
+                }
+              : {};
+
+        const nextJson = {
+          ...parsedJson,
+          ...extraLifecycleFields,
+          status,
+          statusHistory: nextHistory,
+          updatedAt: now,
+        };
+
         db.prepare('UPDATE bookings SET status = ?, booking_json = ?, updated_at = ? WHERE id = ?').run(
           status,
           JSON.stringify(nextJson),
           now,
           booking.id
+        );
+
+        db.prepare(`
+          INSERT INTO status_history (
+            id, booking_id, from_status, to_status, actor_id, actor_role, actor_name,
+            reason, evidence_notes, evidence_json, note_en, note_bn, timestamp
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(
+          historyId,
+          booking.id,
+          fromStatus,
+          status,
+          actorId,
+          actorRole,
+          actorName,
+          effectiveReason,
+          cleanEvidenceNotes,
+          JSON.stringify(safeEvidenceUrls),
+          historyEntry.noteEn,
+          historyEntry.noteBn,
+          now
         );
 
         // If booking completes and payment was already verified online, release EARNING_PENDING -> EARNING_AVAILABLE
@@ -1640,10 +1758,174 @@ export function createFinanceRouter(): express.Router {
         }
       })();
 
-      return res.json({ success: true, status });
+      return res.json({ success: true, status, historyEntry });
     } catch (err: any) {
       return res.status(400).json({ error: err?.message || 'Failed to update booking status.' });
     }
+  });
+
+  router.post('/bookings/:id/dispute', requireAuth, (req: AuthenticatedRequest, res) => {
+    try {
+      const db = getDb();
+      const { reason, evidenceNotes, evidenceUrls } = req.body || {};
+      const booking = db.prepare('SELECT * FROM bookings WHERE id = ?').get(req.params.id) as any;
+      if (!booking) return res.status(404).json({ error: 'Booking not found.' });
+
+      const isOwnerCustomer = booking.customer_id === req.auth!.sub;
+      const isOwnerTech = booking.technician_id === req.auth!.techId;
+      if (req.auth!.role !== 'ADMIN' && !isOwnerCustomer && !isOwnerTech) {
+        return res.status(403).json({ error: 'Forbidden' });
+      }
+
+      const cleanReason = String(reason || '').trim().slice(0, 400);
+      const cleanNotes = String(evidenceNotes || '').trim().slice(0, 1500);
+      if (!cleanReason) {
+        return res.status(400).json({ error: 'Dispute reason is required.' });
+      }
+      if (booking.status === 'CANCELLED') {
+        return res.status(400).json({ error: 'Cancelled bookings cannot be disputed.' });
+      }
+
+      const safeEvidenceUrls = Array.isArray(evidenceUrls)
+        ? evidenceUrls.filter((u: any) => typeof u === 'string' && u.trim().length > 0).slice(0, 5)
+        : [];
+      const fromStatus = String(booking.status || 'REQUESTED');
+      const now = new Date().toISOString();
+      const actorId = req.auth!.sub;
+      const actorRole = req.auth!.role;
+      const actorName = req.auth!.name || actorRole;
+      const historyId = uid('hist');
+      const noteEn = `Dispute opened by ${actorRole}: ${cleanReason}`;
+      const noteBn = `${actorRole === 'TECHNICIAN' ? 'টেকনিশিয়ান' : actorRole === 'ADMIN' ? 'অ্যাডমিন' : 'গ্রাহক'} ডিসপুট দায়ের করেছেন: ${cleanReason}`;
+
+      const historyEntry = {
+        id: historyId,
+        status: 'DISPUTED',
+        fromStatus,
+        toStatus: 'DISPUTED',
+        actorId,
+        actorRole,
+        actorName,
+        reason: cleanReason,
+        evidenceNotes: cleanNotes,
+        evidenceUrls: safeEvidenceUrls,
+        timestamp: now,
+        noteEn,
+        noteBn,
+        immutable: true,
+      };
+
+      db.transaction(() => {
+        let parsedJson: Record<string, any> = {};
+        if (booking.booking_json) {
+          try {
+            parsedJson = JSON.parse(booking.booking_json);
+          } catch {
+            parsedJson = {};
+          }
+        }
+        const nextHistory = [
+          ...(Array.isArray(parsedJson.statusHistory) ? parsedJson.statusHistory : []),
+          historyEntry,
+        ];
+        const nextJson = {
+          ...parsedJson,
+          status: 'DISPUTED',
+          disputedBy: actorRole,
+          disputeReason: cleanReason,
+          disputeNotes: cleanNotes,
+          disputeEvidenceUrls: safeEvidenceUrls,
+          disputedAt: now,
+          statusHistory: nextHistory,
+          updatedAt: now,
+        };
+        db.prepare('UPDATE bookings SET status = ?, booking_json = ?, updated_at = ? WHERE id = ?').run(
+          'DISPUTED',
+          JSON.stringify(nextJson),
+          now,
+          booking.id
+        );
+        db.prepare(`
+          INSERT INTO status_history (
+            id, booking_id, from_status, to_status, actor_id, actor_role, actor_name,
+            reason, evidence_notes, evidence_json, note_en, note_bn, timestamp
+          ) VALUES (?, ?, ?, 'DISPUTED', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(
+          historyId,
+          booking.id,
+          fromStatus,
+          actorId,
+          actorRole,
+          actorName,
+          cleanReason,
+          cleanNotes,
+          JSON.stringify(safeEvidenceUrls),
+          noteEn,
+          noteBn,
+          now
+        );
+      })();
+
+      return res.status(201).json({ success: true, status: 'DISPUTED', historyEntry });
+    } catch (err: any) {
+      return res.status(400).json({ error: err?.message || 'Failed to submit booking dispute.' });
+    }
+  });
+
+  router.get('/bookings/:id/status-history', requireAuth, (req: AuthenticatedRequest, res) => {
+    try {
+      const db = getDb();
+      const booking = db.prepare('SELECT id, customer_id, technician_id, booking_json FROM bookings WHERE id = ?').get(req.params.id) as any;
+      if (!booking) return res.status(404).json({ error: 'Booking not found.' });
+
+      const isOwnerCustomer = booking.customer_id === req.auth!.sub;
+      const isOwnerTech = booking.technician_id === req.auth!.techId;
+      if (req.auth!.role !== 'ADMIN' && !isOwnerCustomer && !isOwnerTech) {
+        return res.status(403).json({ error: 'Forbidden' });
+      }
+
+      const rows = db.prepare(
+        `SELECT id, booking_id as bookingId, from_status as fromStatus, to_status as toStatus,
+         actor_id as actorId, actor_role as actorRole, actor_name as actorName,
+         reason, evidence_notes as evidenceNotes, evidence_json as evidenceJson,
+         note_en as noteEn, note_bn as noteBn, timestamp
+         FROM status_history WHERE booking_id = ? ORDER BY timestamp ASC`
+      ).all(booking.id) as any[];
+
+      const history = rows.map((r) => {
+        let evidenceUrls: string[] = [];
+        try {
+          evidenceUrls = JSON.parse(r.evidenceJson || '[]');
+        } catch {
+          evidenceUrls = [];
+        }
+        return {
+          id: r.id,
+          bookingId: r.bookingId,
+          status: r.toStatus,
+          fromStatus: r.fromStatus,
+          toStatus: r.toStatus,
+          actorId: r.actorId,
+          actorRole: r.actorRole,
+          actorName: r.actorName,
+          reason: r.reason,
+          evidenceNotes: r.evidenceNotes,
+          evidenceUrls,
+          noteEn: r.noteEn,
+          noteBn: r.noteBn,
+          timestamp: r.timestamp,
+          immutable: true,
+        };
+      });
+
+      return res.json({ history });
+    } catch (err: any) {
+      return res.status(500).json({ error: err?.message || 'Failed to load status history.' });
+    }
+  });
+
+  router.all('/bookings/:id/status-history*', (_req, res) => {
+    return res.status(405).json({ error: 'Status history entries are immutable and cannot be edited or deleted.' });
   });
 
   // Extra work / Material charge requests (Technician submits -> Customer must explicitly Approve/Reject)
@@ -2111,9 +2393,63 @@ export function createFinanceRouter(): express.Router {
           graceDate.toISOString()
         );
 
-        db.prepare("UPDATE bookings SET status = 'COMPLETED', payment_method = 'cash', payment_status = 'CASH_ON_SERVICE', updated_at = ? WHERE id = ?").run(
-          nowDate.toISOString(),
+        const cashNowIso = nowDate.toISOString();
+        const cashHistId = uid('hist');
+        let parsedCashBookingJson: Record<string, any> = {};
+        if (booking.booking_json) {
+          try {
+            parsedCashBookingJson = JSON.parse(booking.booking_json);
+          } catch {
+            parsedCashBookingJson = {};
+          }
+        }
+        const cashHistEntry = {
+          id: cashHistId,
+          status: 'COMPLETED',
+          fromStatus: booking.status || 'IN_PROGRESS',
+          toStatus: 'COMPLETED',
+          actorId: req.auth!.sub,
+          actorRole: 'TECHNICIAN',
+          actorName: booking.technician_name || req.auth!.name || 'Technician',
+          reason: 'Cash payment collected & service completed',
+          timestamp: cashNowIso,
+          noteEn: 'Service completed with cash collection recorded.',
+          noteBn: 'নগদ পেমেন্ট সংগ্রহ করে কাজ সম্পন্ন করা হয়েছে।',
+          immutable: true,
+        };
+        const nextCashBookingJson = {
+          ...parsedCashBookingJson,
+          status: 'COMPLETED',
+          paymentMethod: 'cash',
+          paymentStatus: 'CASH_ON_SERVICE',
+          statusHistory: [
+            ...(Array.isArray(parsedCashBookingJson.statusHistory) ? parsedCashBookingJson.statusHistory : []),
+            cashHistEntry,
+          ],
+          updatedAt: cashNowIso,
+        };
+
+        db.prepare("UPDATE bookings SET status = 'COMPLETED', payment_method = 'cash', payment_status = 'CASH_ON_SERVICE', booking_json = ?, updated_at = ? WHERE id = ?").run(
+          JSON.stringify(nextCashBookingJson),
+          cashNowIso,
           bookingId
+        );
+
+        db.prepare(`
+          INSERT INTO status_history (
+            id, booking_id, from_status, to_status, actor_id, actor_role, actor_name,
+            reason, evidence_notes, evidence_json, note_en, note_bn, timestamp
+          ) VALUES (?, ?, ?, 'COMPLETED', ?, 'TECHNICIAN', ?, ?, '', '[]', ?, ?, ?)
+        `).run(
+          cashHistId,
+          bookingId,
+          booking.status || 'IN_PROGRESS',
+          req.auth!.sub,
+          cashHistEntry.actorName,
+          cashHistEntry.reason,
+          cashHistEntry.noteEn,
+          cashHistEntry.noteBn,
+          cashNowIso
         );
       })();
 

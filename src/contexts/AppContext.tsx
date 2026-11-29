@@ -1,6 +1,7 @@
 import React, { createContext, useContext, useState, useEffect, useRef } from 'react';
 import {
   User,
+  UserRole,
   Booking,
   BookingStatus,
   ChatMessage,
@@ -11,6 +12,7 @@ import {
   ReportItem,
   Review,
   ServiceCategory,
+  StatusHistoryItem,
   Technician,
   WarrantyClaim,
   AvailabilityStatus,
@@ -20,6 +22,7 @@ import { useAuth } from './AuthContext';
 import { resolveCustomerCoordinates } from '../utils/geoUtils';
 import {
   getStoredAuthToken,
+  submitServerBookingDispute,
   syncTechnicianToServer,
   updateServerBookingStatus,
 } from '../services/financeApi';
@@ -33,6 +36,7 @@ import {
   saveBookingToFirestore,
   updateBookingInFirestore,
   deleteBookingFromFirestore,
+  saveBookingStatusHistoryToFirestore,
   subscribeToFirestoreTechnicians,
   saveTechnicianToFirestore,
   updateTechnicianInFirestore,
@@ -82,7 +86,22 @@ interface AppContextType {
   updateCategory: (categoryId: string, updates: Partial<ServiceCategory>) => void;
   deleteCategory: (categoryId: string) => void;
   createBooking: (bookingInput: Partial<Booking>) => Booking;
-  updateBookingStatus: (bookingId: string, status: BookingStatus, noteEn?: string, noteBn?: string) => void;
+  updateBookingStatus: (
+    bookingId: string,
+    status: BookingStatus,
+    noteEn?: string,
+    noteBn?: string,
+    meta?: {
+      cancelledBy?: UserRole;
+      cancellationReason?: string;
+      reason?: string;
+      evidenceNotes?: string;
+      evidenceUrls?: string[];
+      actorId?: string;
+      actorRole?: UserRole | 'SYSTEM';
+      actorName?: string;
+    }
+  ) => void;
   deleteBooking: (bookingId: string) => void;
   generateInvoice: (bookingId: string, invoiceData: Partial<Invoice>) => void;
   submitReview: (reviewInput: Omit<Review, 'id' | 'createdAt'>) => void;
@@ -112,7 +131,11 @@ interface AppContextType {
   updateWarrantyStatus: (claimId: string, status: WarrantyClaim['status'], note?: string) => void;
   deleteWarrantyClaim: (claimId: string) => void;
   submitReport: (report: Omit<ReportItem, 'id' | 'createdAt' | 'status'>) => void;
-  resolveReport: (reportId: string, resolution: string) => void;
+  resolveReport: (
+    reportId: string,
+    resolution: string,
+    nextBookingStatus?: 'COMPLETED' | 'CANCELLED' | 'DISPUTED'
+  ) => void;
   deleteReport: (reportId: string) => void;
   addMaintenanceReminder: (reminder: Omit<MaintenanceReminder, 'id' | 'active'>) => void;
   deleteMaintenanceReminder: (id: string) => void;
@@ -505,6 +528,35 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     void deleteCategoryFromFirestore(categoryId);
   };
 
+  const buildStatusHistoryEntry = (params: {
+    fromStatus: BookingStatus | null;
+    toStatus: BookingStatus;
+    actorId?: string;
+    actorRole?: UserRole | 'SYSTEM';
+    actorName?: string;
+    reason?: string;
+    evidenceNotes?: string;
+    evidenceUrls?: string[];
+    noteEn: string;
+    noteBn: string;
+    timestamp?: string;
+  }): StatusHistoryItem => ({
+    id: `hist-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    status: params.toStatus,
+    fromStatus: params.fromStatus,
+    toStatus: params.toStatus,
+    actorId: params.actorId || currentUser?.id || 'system',
+    actorRole: params.actorRole || currentUser?.role || 'SYSTEM',
+    actorName: params.actorName || currentUser?.name || 'System',
+    ...(params.reason ? { reason: params.reason } : {}),
+    ...(params.evidenceNotes ? { evidenceNotes: params.evidenceNotes } : {}),
+    ...(params.evidenceUrls && params.evidenceUrls.length > 0 ? { evidenceUrls: params.evidenceUrls } : {}),
+    timestamp: params.timestamp || new Date().toISOString(),
+    noteEn: params.noteEn,
+    noteBn: params.noteBn,
+    immutable: true,
+  });
+
   const createBooking = (input: Partial<Booking>): Booking => {
     const bookingNumber =
       input.bookingNumber ||
@@ -517,12 +569,27 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const estVisit = input.estimatedVisitingFee ?? 0;
     const estLabMin = input.estimatedLabourMin ?? 0;
     const estLabMax = input.estimatedLabourMax ?? 0;
+    const nowIso = input.createdAt || new Date().toISOString();
+    const customerId = input.customerId || currentUser?.id || '';
+    const customerName = input.customerName || currentUser?.name || '';
+    const initialStatus = input.status || 'REQUESTED';
+    const initialHistoryEntry = buildStatusHistoryEntry({
+      fromStatus: null,
+      toStatus: initialStatus,
+      actorId: customerId || 'customer',
+      actorRole: 'CUSTOMER',
+      actorName: customerName || 'Customer',
+      reason: 'Booking requested by customer',
+      noteEn: 'Booking requested by customer.',
+      noteBn: 'গ্রাহক বুকিং আবেদন সম্পন্ন করেছেন।',
+      timestamp: nowIso,
+    });
 
     const newBooking: Booking = {
       id: input.id || `book-${Date.now()}`,
       bookingNumber,
-      customerId: input.customerId || currentUser?.id || '',
-      customerName: input.customerName || currentUser?.name || '',
+      customerId,
+      customerName,
       customerPhone: input.customerPhone || currentUser?.phone || '',
       customerDivision: input.customerDivision || currentUser?.division || 'Dhaka',
       customerDistrict: districtVal,
@@ -540,7 +607,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       serviceNameBn: input.serviceNameBn || 'হোম সার্ভিস',
       problemDescription: input.problemDescription || '',
       mediaUrls: input.mediaUrls || [],
-      date: input.date || new Date().toISOString().split('T')[0],
+      date: input.date || nowIso.split('T')[0],
       timeSlot: input.timeSlot || '10:00 AM - 12:00 PM',
       urgency: input.urgency || 'normal',
       estimatedVisitingFee: estVisit,
@@ -549,20 +616,26 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       estimatedTotalMin: input.estimatedTotalMin ?? estVisit + estLabMin,
       estimatedTotalMax: input.estimatedTotalMax ?? estVisit + estLabMax,
       finalTotal: input.finalTotal,
-      status: input.status || 'REQUESTED',
-      statusHistory: input.statusHistory || [
-        {
-          status: 'REQUESTED',
-          timestamp: new Date().toISOString(),
-          noteEn: 'Booking requested by customer.',
-          noteBn: 'গ্রাহক বুকিং আবেদন সম্পন্ন করেছেন।',
-        },
-      ],
+      status: initialStatus,
+      statusHistory:
+        input.statusHistory && input.statusHistory.length > 0
+          ? input.statusHistory.map((h) => ({
+              ...h,
+              id: h.id || initialHistoryEntry.id,
+              fromStatus: h.fromStatus ?? null,
+              toStatus: h.toStatus || h.status,
+              actorId: h.actorId || customerId || 'customer',
+              actorRole: h.actorRole || 'CUSTOMER',
+              actorName: h.actorName || customerName || 'Customer',
+              reason: h.reason || h.noteEn,
+              immutable: true,
+            }))
+          : [initialHistoryEntry],
       paymentStatus: input.paymentStatus || 'PENDING',
       paymentMethod: input.paymentMethod || 'cash',
       warrantyDays: input.warrantyDays || 14,
-      createdAt: input.createdAt || new Date().toISOString(),
-      updatedAt: input.updatedAt || new Date().toISOString(),
+      createdAt: nowIso,
+      updatedAt: input.updatedAt || nowIso,
     };
 
     setBookings((prev) => [newBooking, ...prev]);
@@ -617,6 +690,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setNotifications((prev) => [...newNotifs, ...prev]);
     newNotifs.forEach((n) => void saveNotificationToFirestore(n));
     void saveBookingToFirestore(newBooking);
+    if (newBooking.statusHistory[0]) {
+      void saveBookingStatusHistoryToFirestore(newBooking.id, newBooking.statusHistory[0]);
+    }
 
     return newBooking;
   };
@@ -625,9 +701,23 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     bookingId: string,
     status: BookingStatus,
     noteEn?: string,
-    noteBn?: string
+    noteBn?: string,
+    meta?: {
+      cancelledBy?: UserRole;
+      cancellationReason?: string;
+      reason?: string;
+      evidenceNotes?: string;
+      evidenceUrls?: string[];
+      actorId?: string;
+      actorRole?: UserRole | 'SYSTEM';
+      actorName?: string;
+    }
   ) => {
-    const targetBooking = bookings.find((b) => b.id === bookingId);
+    const targetBooking = bookingsRef.current.find((b) => b.id === bookingId) || bookings.find((b) => b.id === bookingId);
+    if (targetBooking?.status === 'COMPLETED' && status === 'CANCELLED') {
+      return;
+    }
+
     const statusLabels: Record<BookingStatus, { en: string; bn: string }> = {
       REQUESTED: { en: 'Requested', bn: 'অনুরোধকৃত' },
       ACCEPTED: { en: 'Accepted', bn: 'গৃহীত হয়েছে' },
@@ -640,14 +730,60 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
     const label = statusLabels[status] || { en: status, bn: status };
 
-    const historyItem = {
-      status,
-      timestamp: new Date().toISOString(),
-      noteEn: noteEn || `Status updated to ${label.en}`,
-      noteBn: noteBn || `স্ট্যাটাস পরিবর্তন: ${label.bn}`,
-    };
-    const nextHistory = targetBooking ? [...targetBooking.statusHistory, historyItem] : [historyItem];
-    const updatedAt = new Date().toISOString();
+    const cleanReason = (meta?.cancellationReason || meta?.reason || '').trim().slice(0, 400);
+    const actorRole = meta?.actorRole || (status === 'CANCELLED' && meta?.cancelledBy) || currentUser?.role || 'SYSTEM';
+    const actorId = meta?.actorId || currentUser?.id || (actorRole === 'TECHNICIAN' ? targetBooking?.technicianId : targetBooking?.customerId) || 'system';
+    const actorName = meta?.actorName || currentUser?.name || (actorRole === 'TECHNICIAN' ? targetBooking?.technicianName : targetBooking?.customerName) || 'System';
+    const cancelledBy = status === 'CANCELLED' ? (meta?.cancelledBy || currentUser?.role || 'CUSTOMER') : undefined;
+    const nowIso = new Date().toISOString();
+
+    const resolvedNoteEn =
+      noteEn ||
+      (status === 'CANCELLED' && cleanReason
+        ? `Cancelled (${cleanReason})`
+        : `Status updated to ${label.en}`);
+    const resolvedNoteBn =
+      noteBn ||
+      (status === 'CANCELLED' && cleanReason
+        ? `বুকিং বাতিল (${cleanReason})`
+        : `স্ট্যাটাস পরিবর্তন: ${label.bn}`);
+
+    const historyItem = buildStatusHistoryEntry({
+      fromStatus: targetBooking?.status ?? null,
+      toStatus: status,
+      actorId,
+      actorRole,
+      actorName,
+      reason: cleanReason || resolvedNoteEn,
+      evidenceNotes: meta?.evidenceNotes,
+      evidenceUrls: meta?.evidenceUrls,
+      noteEn: resolvedNoteEn,
+      noteBn: resolvedNoteBn,
+      timestamp: nowIso,
+    });
+
+    const existingHistory = Array.isArray(targetBooking?.statusHistory) ? targetBooking.statusHistory : [];
+    const nextHistory = [...existingHistory, historyItem];
+
+    const cancelFields: Partial<Booking> =
+      status === 'CANCELLED'
+        ? {
+            cancelledBy,
+            ...(cleanReason ? { cancellationReason: cleanReason } : {}),
+            cancelledAt: nowIso,
+          }
+        : {};
+
+    const disputeFields: Partial<Booking> =
+      status === 'DISPUTED'
+        ? {
+            disputedBy: (actorRole === 'SYSTEM' ? 'CUSTOMER' : actorRole) as UserRole,
+            ...(cleanReason ? { disputeReason: cleanReason } : {}),
+            ...(meta?.evidenceNotes ? { disputeNotes: meta.evidenceNotes } : {}),
+            ...(meta?.evidenceUrls ? { disputeEvidenceUrls: meta.evidenceUrls } : {}),
+            disputedAt: nowIso,
+          }
+        : {};
 
     setBookings((prev) =>
       prev.map((b) =>
@@ -656,20 +792,24 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           : {
               ...b,
               status,
-              statusHistory: [...b.statusHistory, historyItem],
-              updatedAt,
+              ...cancelFields,
+              ...disputeFields,
+              statusHistory: [...(Array.isArray(b.statusHistory) ? b.statusHistory : []), historyItem],
+              updatedAt: nowIso,
             }
       )
     );
 
     void updateBookingInFirestore(bookingId, {
       status,
+      ...cancelFields,
+      ...disputeFields,
       statusHistory: nextHistory,
-      updatedAt,
+      updatedAt: nowIso,
     });
+    void saveBookingStatusHistoryToFirestore(bookingId, historyItem);
 
     const outNotifs: NotificationItem[] = [];
-    const nowIso = new Date().toISOString();
 
     if (targetBooking?.customerId) {
       outNotifs.push({
@@ -678,8 +818,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         role: 'CUSTOMER',
         titleEn: `Booking #${targetBooking.bookingNumber}: ${label.en}`,
         titleBn: `বুকিং #${targetBooking.bookingNumber}: ${label.bn}`,
-        messageEn: noteEn || `Your booking status changed to ${label.en}.`,
-        messageBn: noteBn || `আপনার বুকিং স্ট্যাটাস পরিবর্তিত হয়ে "${label.bn}" হয়েছে।`,
+        messageEn: resolvedNoteEn,
+        messageBn: resolvedNoteBn,
         type: 'booking',
         link: `/booking/${bookingId}`,
         isRead: false,
@@ -687,15 +827,39 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       });
     }
 
-    if (targetBooking && (status === 'ACCEPTED' || status === 'COMPLETED' || status === 'CANCELLED')) {
+    if (targetBooking && status === 'CANCELLED' && targetBooking.technicianId && cancelledBy !== 'TECHNICIAN') {
+      outNotifs.push({
+        id: `notif-bk-tech-${Date.now() + 2}`,
+        userId: targetBooking.technicianId,
+        role: 'TECHNICIAN',
+        titleEn: `Booking #${targetBooking.bookingNumber} Cancelled by Customer`,
+        titleBn: `বুকিং #${targetBooking.bookingNumber} কাস্টমার বাতিল করেছেন`,
+        messageEn: cleanReason
+          ? `${targetBooking.customerName} cancelled the booking. Reason: ${cleanReason}`
+          : `${targetBooking.customerName} cancelled booking #${targetBooking.bookingNumber}.`,
+        messageBn: cleanReason
+          ? `${targetBooking.customerName} বুকিংটি বাতিল করেছেন। কারণ: ${cleanReason}`
+          : `${targetBooking.customerName} বুকিং #${targetBooking.bookingNumber} বাতিল করেছেন।`,
+        type: 'booking',
+        link: '/technician/jobs',
+        isRead: false,
+        createdAt: nowIso,
+      });
+    }
+
+    if (targetBooking && (status === 'ACCEPTED' || status === 'COMPLETED' || status === 'CANCELLED' || status === 'DISPUTED')) {
+      const notifActorName =
+        status === 'CANCELLED' && cancelledBy === 'CUSTOMER'
+          ? targetBooking.customerName
+          : actorName || targetBooking.technicianName;
       outNotifs.push({
         id: `notif-bk-adm-${Date.now() + 1}`,
         userId: 'ADMIN_BROADCAST',
         role: 'ADMIN',
         titleEn: `Booking #${targetBooking.bookingNumber} ${label.en}`,
         titleBn: `বুকিং #${targetBooking.bookingNumber} — ${label.bn}`,
-        messageEn: `${targetBooking.technicianName} updated booking #${targetBooking.bookingNumber} (${targetBooking.customerName}) to ${label.en}.`,
-        messageBn: `${targetBooking.technicianName} বুকিং #${targetBooking.bookingNumber} (${targetBooking.customerName}) আপডেট করে "${label.bn}" করেছেন।`,
+        messageEn: `${notifActorName} updated booking #${targetBooking.bookingNumber} (${targetBooking.customerName}) to ${label.en}.${cleanReason ? ` (${cleanReason})` : ''}`,
+        messageBn: `${notifActorName} বুকিং #${targetBooking.bookingNumber} (${targetBooking.customerName}) আপডেট করে "${label.bn}" করেছেন।${cleanReason ? ` (${cleanReason})` : ''}`,
         type: 'booking',
         link: '/admin/dashboard',
         isRead: false,
@@ -709,7 +873,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
 
     if (getStoredAuthToken()) {
-      void updateServerBookingStatus(bookingId, status, noteEn, noteBn).catch(() => {});
+      void updateServerBookingStatus(bookingId, status, resolvedNoteEn, resolvedNoteBn, {
+        reason: cleanReason || resolvedNoteEn,
+        evidenceNotes: meta?.evidenceNotes,
+        evidenceUrls: meta?.evidenceUrls,
+      }).catch(() => {});
     }
   };
 
@@ -747,6 +915,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
 
     const nowIso = new Date().toISOString();
+    const completionReason = `Invoice ${invoice.invoiceNumber} generated (৳${total})`;
+    const completionEntry = buildStatusHistoryEntry({
+      fromStatus: booking.status,
+      toStatus: 'COMPLETED',
+      actorId: currentUser?.id || booking.technicianId || 'technician',
+      actorRole: currentUser?.role || 'TECHNICIAN',
+      actorName: currentUser?.name || booking.technicianName || 'Technician',
+      reason: completionReason,
+      noteEn: `Work completed & invoice ${invoice.invoiceNumber} issued (৳${total}).`,
+      noteBn: `কাজ সম্পন্ন হয়েছে এবং ইনভয়েস ${invoice.invoiceNumber} (৳${total}) তৈরি করা হয়েছে।`,
+      timestamp: nowIso,
+    });
+    const nextHistory = [...(Array.isArray(booking.statusHistory) ? booking.statusHistory : []), completionEntry];
 
     setBookings((prev) =>
       prev.map((b) =>
@@ -757,6 +938,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
               finalTotal: total,
               paymentStatus: invoice.paymentStatus,
               status: 'COMPLETED',
+              statusHistory: [...(Array.isArray(b.statusHistory) ? b.statusHistory : []), completionEntry],
+              updatedAt: nowIso,
             }
           : b
       )
@@ -767,8 +950,20 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       finalTotal: total,
       paymentStatus: invoice.paymentStatus,
       status: 'COMPLETED',
+      statusHistory: nextHistory,
       updatedAt: nowIso,
     });
+    void saveBookingStatusHistoryToFirestore(bookingId, completionEntry);
+
+    if (getStoredAuthToken()) {
+      void updateServerBookingStatus(
+        bookingId,
+        'COMPLETED',
+        completionEntry.noteEn,
+        completionEntry.noteBn,
+        { reason: completionReason }
+      ).catch(() => {});
+    }
 
     const outNotifs: NotificationItem[] = [];
     if (booking.customerId) {
@@ -1328,41 +1523,122 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   };
 
   const submitReport = (report: Omit<ReportItem, 'id' | 'createdAt' | 'status'>) => {
+    const nowIso = new Date().toISOString();
+    const targetBooking =
+      bookingsRef.current.find((b) => b.id === report.bookingId) ||
+      bookings.find((b) => b.id === report.bookingId);
+    const previousStatus = report.previousBookingStatus || targetBooking?.status;
+    const safeEvidence = Array.isArray(report.evidenceUrls)
+      ? report.evidenceUrls.filter((u) => Boolean(u && u.trim())).slice(0, 5)
+      : [];
+
     const newReport: ReportItem = {
       ...report,
+      ...(safeEvidence.length > 0 ? { evidenceUrls: safeEvidence } : {}),
+      ...(previousStatus ? { previousBookingStatus: previousStatus } : {}),
       id: `rep-${Date.now()}`,
-      createdAt: new Date().toISOString(),
+      createdAt: nowIso,
       status: 'OPEN',
     };
     setReports((prev) => [newReport, ...prev]);
     void saveReportToFirestore(newReport);
 
-    setBookings((prev) =>
-      prev.map((b) => (b.id === report.bookingId ? { ...b, status: 'DISPUTED' } : b))
-    );
-    void updateBookingInFirestore(report.bookingId, {
-      status: 'DISPUTED',
-      updatedAt: new Date().toISOString(),
-    });
+    const canDisputeBooking = targetBooking && targetBooking.status !== 'CANCELLED';
+    if (canDisputeBooking) {
+      const disputeHistoryEntry = buildStatusHistoryEntry({
+        fromStatus: targetBooking.status,
+        toStatus: 'DISPUTED',
+        actorId: report.reporterId,
+        actorRole: report.reporterRole,
+        actorName: report.reporterName,
+        reason: report.reason,
+        evidenceNotes: report.description,
+        evidenceUrls: safeEvidence,
+        noteEn: `Dispute raised by ${report.reporterName} (${report.reporterRole}): ${report.reason}`,
+        noteBn: `${report.reporterName} (${report.reporterRole === 'TECHNICIAN' ? 'টেকনিশিয়ান' : 'গ্রাহক'}) ডিসপুট দায়ের করেছেন: ${report.reason}`,
+        timestamp: nowIso,
+      });
 
-    const adminNotif: NotificationItem = {
-      id: `notif-rep-${Date.now()}`,
-      userId: 'ADMIN_BROADCAST',
-      role: 'ADMIN',
-      titleEn: `New Dispute Report`,
-      titleBn: `⚠️ নতুন রিপোর্ট / অভিযোগ জমা হয়েছে`,
-      messageEn: `${report.reason}: ${(report.description || '').slice(0, 80)}`,
-      messageBn: `${report.reason}: ${(report.description || '').slice(0, 80)}`,
-      type: 'system',
-      link: '/admin/dashboard',
-      isRead: false,
-      createdAt: new Date().toISOString(),
-    };
-    setNotifications((prev) => [adminNotif, ...prev]);
-    void saveNotificationToFirestore(adminNotif);
+      const nextHistory = [
+        ...(Array.isArray(targetBooking.statusHistory) ? targetBooking.statusHistory : []),
+        disputeHistoryEntry,
+      ];
+
+      const disputeBookingPatch: Partial<Booking> = {
+        status: 'DISPUTED',
+        disputedBy: report.reporterRole,
+        disputeReason: report.reason,
+        disputeNotes: report.description,
+        ...(safeEvidence.length > 0 ? { disputeEvidenceUrls: safeEvidence } : {}),
+        disputedAt: nowIso,
+        statusHistory: nextHistory,
+        updatedAt: nowIso,
+      };
+
+      setBookings((prev) =>
+        prev.map((b) =>
+          b.id === report.bookingId
+            ? {
+                ...b,
+                ...disputeBookingPatch,
+                statusHistory: [...(Array.isArray(b.statusHistory) ? b.statusHistory : []), disputeHistoryEntry],
+              }
+            : b
+        )
+      );
+      void updateBookingInFirestore(report.bookingId, disputeBookingPatch);
+      void saveBookingStatusHistoryToFirestore(report.bookingId, disputeHistoryEntry);
+
+      if (getStoredAuthToken()) {
+        void submitServerBookingDispute(report.bookingId, {
+          reason: report.reason,
+          evidenceNotes: report.description,
+          evidenceUrls: safeEvidence,
+        }).catch(() => {});
+      }
+    }
+
+    const outNotifs: NotificationItem[] = [
+      {
+        id: `notif-rep-${Date.now()}`,
+        userId: 'ADMIN_BROADCAST',
+        role: 'ADMIN',
+        titleEn: `New Dispute (#${report.bookingNumber}): ${report.reason}`,
+        titleBn: `⚠️ নতুন ডিসপুট (#${report.bookingNumber}): ${report.reason}`,
+        messageEn: `${report.reporterName} (${report.reporterRole}) reported: ${(report.description || '').slice(0, 100)}`,
+        messageBn: `${report.reporterName} অভিযোগ করেছেন: ${(report.description || '').slice(0, 100)}`,
+        type: 'system',
+        link: '/admin/dashboard',
+        isRead: false,
+        createdAt: nowIso,
+      },
+    ];
+
+    if (report.targetId && report.targetId !== report.reporterId) {
+      outNotifs.push({
+        id: `notif-rep-target-${Date.now() + 1}`,
+        userId: report.targetId,
+        role: report.targetRole,
+        titleEn: `Dispute Opened on Booking #${report.bookingNumber}`,
+        titleBn: `⚠️ বুকিং #${report.bookingNumber}-এ ডিসপুট দায়ের হয়েছে`,
+        messageEn: `${report.reporterName} raised a dispute (${report.reason}). Admin is reviewing.`,
+        messageBn: `${report.reporterName} "${report.reason}" বিষয়ে ডিসপুট দায়ের করেছেন। অ্যাডমিন পর্যালোচনা করছেন।`,
+        type: 'system',
+        link: report.targetRole === 'TECHNICIAN' ? '/technician/dashboard' : `/booking/${report.bookingId}`,
+        isRead: false,
+        createdAt: nowIso,
+      });
+    }
+
+    setNotifications((prev) => [...outNotifs, ...prev]);
+    outNotifs.forEach((n) => void saveNotificationToFirestore(n));
   };
 
-  const resolveReport = (reportId: string, resolution: string) => {
+  const resolveReport = (
+    reportId: string,
+    resolution: string,
+    nextBookingStatus?: 'COMPLETED' | 'CANCELLED' | 'DISPUTED'
+  ) => {
     const targetReport = reports.find((r) => r.id === reportId);
     setReports((prev) =>
       prev.map((r) => {
@@ -1375,6 +1651,65 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
     if (targetReport) {
       const nowIso = new Date().toISOString();
+      const targetBooking =
+        bookingsRef.current.find((b) => b.id === targetReport.bookingId) ||
+        bookings.find((b) => b.id === targetReport.bookingId);
+
+      if (targetBooking) {
+        const resolvedToStatus: BookingStatus =
+          nextBookingStatus ||
+          (targetBooking.status === 'DISPUTED'
+            ? targetReport.previousBookingStatus && targetReport.previousBookingStatus !== 'DISPUTED'
+              ? targetReport.previousBookingStatus
+              : 'COMPLETED'
+            : targetBooking.status);
+
+        const resolveHistoryItem = buildStatusHistoryEntry({
+          fromStatus: targetBooking.status,
+          toStatus: resolvedToStatus,
+          actorId: currentUser?.id || 'admin',
+          actorRole: 'ADMIN',
+          actorName: currentUser?.name || 'Admin',
+          reason: `Dispute resolved: ${resolution}`,
+          noteEn: `Admin resolved dispute (${targetReport.reason}): ${resolution}`,
+          noteBn: `অ্যাডমিন ডিসপুট নিষ্পত্তি করেছেন (${targetReport.reason}): ${resolution}`,
+          timestamp: nowIso,
+        });
+        const nextHistory = [
+          ...(Array.isArray(targetBooking.statusHistory) ? targetBooking.statusHistory : []),
+          resolveHistoryItem,
+        ];
+
+        setBookings((prev) =>
+          prev.map((b) =>
+            b.id === targetBooking.id
+              ? {
+                  ...b,
+                  status: resolvedToStatus,
+                  statusHistory: [...(Array.isArray(b.statusHistory) ? b.statusHistory : []), resolveHistoryItem],
+                  updatedAt: nowIso,
+                }
+              : b
+          )
+        );
+        void updateBookingInFirestore(targetBooking.id, {
+          status: resolvedToStatus,
+          statusHistory: nextHistory,
+          updatedAt: nowIso,
+        });
+        void saveBookingStatusHistoryToFirestore(targetBooking.id, resolveHistoryItem);
+
+        if (getStoredAuthToken()) {
+          void updateServerBookingStatus(
+            targetBooking.id,
+            resolvedToStatus,
+            resolveHistoryItem.noteEn,
+            resolveHistoryItem.noteBn,
+            { reason: resolution }
+          ).catch(() => {});
+        }
+      }
+
       const outNotifs: NotificationItem[] = [];
 
       if (targetReport.reporterId) {
@@ -1400,8 +1735,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           role: targetReport.targetRole,
           titleEn: `Dispute Review Closed by Admin`,
           titleBn: `অ্যাডমিন অভিযোগ পর্যালোচনা সম্পন্ন করেছেন`,
-          messageEn: `Admin recorded resolution for booking #${targetReport.bookingId}: ${resolution}`,
-          messageBn: `বুকিং সংক্রান্ত অভিযোগটির ব্যাপারে অ্যাডমিন সিদ্ধান্ত জানিয়েছেন: ${resolution}`,
+          messageEn: `Admin recorded resolution for booking #${targetReport.bookingNumber}: ${resolution}`,
+          messageBn: `বুকিং #${targetReport.bookingNumber} সংক্রান্ত অভিযোগটির ব্যাপারে অ্যাডমিন সিদ্ধান্ত জানিয়েছেন: ${resolution}`,
           type: 'system',
           link: targetReport.targetRole === 'TECHNICIAN' ? '/technician/dashboard' : `/booking/${targetReport.bookingId}`,
           isRead: false,

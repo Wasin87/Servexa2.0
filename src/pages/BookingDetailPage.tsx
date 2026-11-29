@@ -17,11 +17,15 @@ import {
   Check,
   X,
   Lock,
-  Edit3
+  Edit3,
+  ShieldAlert,
+  History,
+  Image as ImageIcon
 } from 'lucide-react';
 import { useApp } from '../contexts/AppContext';
 import { useLanguage } from '../contexts/LanguageContext';
 import { useAuth } from '../contexts/AuthContext';
+import { useToast } from '../contexts/ToastContext';
 import { StatusBadge } from '../components/common/StatusBadge';
 import { InvoiceModal } from '../components/common/InvoiceModal';
 import { ReviewModal } from '../components/common/ReviewModal';
@@ -29,9 +33,10 @@ import { ReportModal } from '../components/common/ReportModal';
 import { ChatModal } from '../components/common/ChatModal';
 import { DemoPaymentGatewayModal } from '../components/common/DemoPaymentGatewayModal';
 import { TechnicianRouteMap } from '../components/map/TechnicianRouteMap';
-import { BookingStatus, Technician } from '../types';
+import { BookingStatus, StatusHistoryItem, Technician } from '../types';
 import {
   fetchBookingFinanceDetails,
+  fetchServerBookingStatusHistory,
   respondToExtraCharge,
   fetchPaymentProviders,
 } from '../services/financeApi';
@@ -43,6 +48,7 @@ import {
 } from '../services/firestoreFinanceService';
 import {
   saveNotificationToFirestore,
+  subscribeToBookingStatusHistory,
   updateBookingInFirestore,
 } from '../services/firestoreService';
 import type {
@@ -59,6 +65,7 @@ export const BookingDetailPage: React.FC = () => {
   const { bookings, technicians, warranties, reviews, updateBookingStatus, submitWarrantyClaim, getUnreadChatCount } = useApp();
   const { t, isBangla } = useLanguage();
   const { currentUser, authTokenReady } = useAuth();
+  const { showToast } = useToast();
 
   const [invoiceModalOpen, setInvoiceModalOpen] = useState(false);
   const [reviewModalOpen, setReviewModalOpen] = useState(false);
@@ -67,6 +74,7 @@ export const BookingDetailPage: React.FC = () => {
   const [warrantyDescription, setWarrantyDescription] = useState('');
   const [warrantyFormOpen, setWarrantyFormOpen] = useState(false);
   const [confirmCancelOpen, setConfirmCancelOpen] = useState(false);
+  const [cancelReason, setCancelReason] = useState('');
   const [warrantySuccessMessage, setWarrantySuccessMessage] = useState(false);
 
   // Server finance snapshot & payment state
@@ -88,6 +96,9 @@ export const BookingDetailPage: React.FC = () => {
   const [fsPaymentTxs, setFsPaymentTxs] = useState<PaymentTransaction[]>([]);
   const [fsCashCollection, setFsCashCollection] = useState<CashCollectionRecord | null>(null);
   const [fsExtraCharges, setFsExtraCharges] = useState<AdditionalChargeRequest[]>([]);
+  const [fsStatusHistory, setFsStatusHistory] = useState<StatusHistoryItem[]>([]);
+  const [serverStatusHistory, setServerStatusHistory] = useState<StatusHistoryItem[]>([]);
+  const [previewImageUrl, setPreviewImageUrl] = useState<string | null>(null);
 
   const booking = bookings.find((b) => b.id === id);
   const bookingWarranty = booking ? warranties.find(w => w.bookingId === booking.id) : undefined;
@@ -101,11 +112,17 @@ export const BookingDetailPage: React.FC = () => {
         setActiveMethods(provRes.activeMethods);
       }
       if (authTokenReady) {
-        const res = await fetchBookingFinanceDetails(booking.id);
+        const [res, histRes] = await Promise.all([
+          fetchBookingFinanceDetails(booking.id),
+          fetchServerBookingStatusHistory(booking.id).catch(() => ({ history: [] })),
+        ]);
         setSnapshot(res.snapshot);
         setExtraCharges(res.extraCharges || []);
         setPaymentTransactions(res.paymentTransactions || []);
         setCashCollection(res.cashCollection || null);
+        if (Array.isArray(histRes?.history) && histRes.history.length > 0) {
+          setServerStatusHistory(histRes.history);
+        }
       }
     } catch {
       // Seed / local bookings without server snapshots still render seamlessly
@@ -128,10 +145,14 @@ export const BookingDetailPage: React.FC = () => {
     const unsubExtra = subscribeToExtraCharges((list) => {
       setFsExtraCharges(list);
     }, booking.id);
+    const unsubHistory = subscribeToBookingStatusHistory(booking.id, (list) => {
+      setFsStatusHistory(list);
+    });
     return () => {
       unsubTx();
       unsubCash();
       unsubExtra();
+      unsubHistory();
     };
   }, [booking?.id]);
 
@@ -290,9 +311,76 @@ export const BookingDetailPage: React.FC = () => {
   );
   const payableAmount = snapshot?.finalAgreedAmount ?? booking.finalTotal ?? booking.estimatedTotalMax;
 
+  const mergedStatusHistory = React.useMemo(() => {
+    const raw = [
+      ...(Array.isArray(booking.statusHistory) ? booking.statusHistory : []),
+      ...serverStatusHistory,
+      ...fsStatusHistory,
+    ];
+    const byKey = new Map<string, StatusHistoryItem>();
+    for (const item of raw) {
+      if (!item) continue;
+      const toSt = item.toStatus || item.status;
+      const key = item.id || `${toSt}::${(item.timestamp || '').slice(0, 19)}`;
+      const existing = byKey.get(key);
+      if (!existing) {
+        byKey.set(key, item);
+      } else {
+        byKey.set(key, {
+          ...existing,
+          ...item,
+          fromStatus: item.fromStatus !== undefined ? item.fromStatus : existing.fromStatus,
+          actorRole: item.actorRole || existing.actorRole,
+          actorId: item.actorId || existing.actorId,
+          actorName: item.actorName || existing.actorName,
+          reason: item.reason || existing.reason,
+          evidenceNotes: item.evidenceNotes || existing.evidenceNotes,
+          evidenceUrls:
+            item.evidenceUrls && item.evidenceUrls.length > 0
+              ? item.evidenceUrls
+              : existing.evidenceUrls,
+        });
+      }
+    }
+    return Array.from(byKey.values()).sort(
+      (a, b) => new Date(a.timestamp || 0).getTime() - new Date(b.timestamp || 0).getTime()
+    );
+  }, [booking.statusHistory, serverStatusHistory, fsStatusHistory]);
+
   const handleCancelBooking = () => {
-    updateBookingStatus(booking.id, 'CANCELLED', 'Cancelled by customer', 'গ্রাহক দ্বারা বুকিং বাতিল করা হয়েছে');
+    if (booking.status === 'COMPLETED') {
+      showToast(
+        isBangla ? 'সম্পন্ন হওয়া বুকিং বাতিল করা যায় না।' : 'Completed bookings cannot be cancelled.',
+        'error'
+      );
+      return;
+    }
+    const cleanReason =
+      cancelReason.trim() ||
+      (isBangla
+        ? 'এখন বাসায় থাকা সম্ভব হচ্ছে না / অন্য জরুরি কাজ পড়েছে'
+        : 'Not at home right now / urgent work came up');
+    updateBookingStatus(
+      booking.id,
+      'CANCELLED',
+      `Cancelled by customer — ${cleanReason}`,
+      `গ্রাহক বুকিং বাতিল করেছেন — ${cleanReason}`,
+      {
+        cancelledBy: 'CUSTOMER',
+        cancellationReason: cleanReason,
+        actorId: currentUser?.id || booking.customerId,
+        actorRole: currentUser?.role || 'CUSTOMER',
+        actorName: currentUser?.name || booking.customerName,
+      }
+    );
     setConfirmCancelOpen(false);
+    setCancelReason('');
+    showToast(
+      isBangla
+        ? `বুকিং #${booking.bookingNumber} সফলভাবে বাতিল করা হয়েছে এবং টেকনিশিয়ানকে জানানো হয়েছে।`
+        : `Booking #${booking.bookingNumber} cancelled and technician notified.`,
+      'info'
+    );
   };
 
   const handleWarrantySubmit = (e: React.FormEvent) => {
@@ -324,13 +412,26 @@ export const BookingDetailPage: React.FC = () => {
     <div className="py-8 max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 space-y-6">
       {/* Top Bar Navigation & Status */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <button
-          onClick={() => navigate(-1)}
-          className="inline-flex items-center gap-1.5 text-xs font-semibold text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200 transition-colors"
-        >
-          <ArrowLeft className="w-4 h-4" />
-          <span>{t.actions.back}</span>
-        </button>
+        <div className="flex items-center gap-3">
+          <button
+            onClick={() => navigate(-1)}
+            className="inline-flex items-center gap-1.5 text-xs font-semibold text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200 transition-colors cursor-pointer"
+          >
+            <ArrowLeft className="w-4 h-4" />
+            <span>{t.actions.back}</span>
+          </button>
+          {(currentUser?.role === 'CUSTOMER' || currentUser?.id === booking.customerId) && (
+            <>
+              <span className="text-zinc-300 dark:text-zinc-700">|</span>
+              <Link
+                to="/customer/bookings"
+                className="text-xs font-bold text-orange-600 dark:text-orange-400 hover:underline"
+              >
+                {isBangla ? 'আমার বুকিং তালিকা' : 'My Bookings'}
+              </Link>
+            </>
+          )}
+        </div>
 
         <div className="flex items-center gap-3">
           <StatusBadge status={booking.status} type="booking" className="text-sm font-bold" />
@@ -340,6 +441,90 @@ export const BookingDetailPage: React.FC = () => {
           </span>
         </div>
       </div>
+
+      {booking.status === 'CANCELLED' && (
+        <div className="p-4 sm:p-5 rounded-2xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-900/50 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+          <div className="flex items-start gap-2.5 text-rose-800 dark:text-rose-200">
+            <XCircle className="w-5 h-5 text-rose-600 shrink-0 mt-0.5" />
+            <div className="space-y-0.5">
+              <div className="font-black text-sm">
+                {isBangla ? 'এই বুকিংটি বাতিল করা হয়েছে' : 'This booking has been cancelled'}
+              </div>
+              {booking.cancelledBy && (
+                <p className="text-[11px] font-bold uppercase tracking-wide text-rose-600 dark:text-rose-400">
+                  {isBangla ? 'বাতিলকারী:' : 'Cancelled By:'} {booking.cancelledBy}
+                </p>
+              )}
+              {booking.cancellationReason && (
+                <p className="text-rose-700 dark:text-rose-300">
+                  <strong>{isBangla ? 'কারণ:' : 'Reason:'}</strong> {booking.cancellationReason}
+                </p>
+              )}
+            </div>
+          </div>
+          <Link
+            to={`/book?techId=${booking.technicianId}&categoryId=${booking.categoryId}`}
+            className="px-4 py-2 rounded-xl bg-orange-600 hover:bg-orange-500 text-white font-bold text-xs inline-flex items-center gap-1.5 shrink-0 self-start sm:self-auto"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            <span>{isBangla ? 'পুনরায় বুক করুন' : 'Book Again'}</span>
+          </Link>
+        </div>
+      )}
+
+      {booking.status === 'DISPUTED' && (
+        <div className="p-4 sm:p-5 rounded-2xl bg-zinc-950 text-white border-2 border-orange-500 shadow-lg flex flex-col gap-3 text-xs">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="flex items-start gap-3">
+              <div className="p-2 rounded-xl bg-orange-600 text-white shrink-0">
+                <ShieldAlert className="w-5 h-5" />
+              </div>
+              <div className="space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-black text-sm text-white">
+                    {isBangla ? 'বুকিংয়ে ডিসপুট চলমান (DISPUTED)' : 'Active Booking Dispute'}
+                  </span>
+                  {booking.disputedBy && (
+                    <span className="px-2 py-0.5 rounded-md bg-orange-600/20 border border-orange-500/40 text-orange-300 text-[10px] font-black uppercase">
+                      {booking.disputedBy}
+                    </span>
+                  )}
+                </div>
+                {booking.disputeReason && (
+                  <p className="text-orange-300 font-bold">
+                    {isBangla ? 'কারণ:' : 'Reason:'} {booking.disputeReason}
+                  </p>
+                )}
+                {booking.disputeNotes && (
+                  <p className="text-zinc-300 leading-relaxed">{booking.disputeNotes}</p>
+                )}
+              </div>
+            </div>
+            {booking.disputedAt && (
+              <span className="text-[11px] font-mono text-zinc-400">
+                {new Date(booking.disputedAt).toLocaleString()}
+              </span>
+            )}
+          </div>
+          {booking.disputeEvidenceUrls && booking.disputeEvidenceUrls.length > 0 && (
+            <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-zinc-800">
+              <span className="text-[11px] text-zinc-400 font-semibold">
+                {isBangla ? 'সংযুক্ত প্রমাণ:' : 'Submitted Evidence:'}
+              </span>
+              {booking.disputeEvidenceUrls.map((url, idx) => (
+                <button
+                  key={idx}
+                  type="button"
+                  onClick={() => setPreviewImageUrl(url)}
+                  className="w-12 h-12 rounded-lg overflow-hidden border border-orange-500/50 hover:scale-105 transition-transform cursor-pointer"
+                >
+                  <img src={url} alt={`Dispute evidence ${idx + 1}`} className="w-full h-full object-cover" />
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Live Technician Tracking & Route Map for Active Bookings */}
       {['REQUESTED', 'ACCEPTED', 'ON_THE_WAY', 'ARRIVED', 'IN_PROGRESS'].includes(booking.status) && (() => {
@@ -587,24 +772,200 @@ export const BookingDetailPage: React.FC = () => {
             </div>
           )}
 
-          {/* Status Updates Log */}
-          <div className="bg-white dark:bg-zinc-900 p-6 rounded-2xl border border-zinc-200 dark:border-zinc-800 shadow-xs space-y-3">
-            <h3 className="font-bold text-xs uppercase tracking-wider text-zinc-500">
-              {isBangla ? 'স্ট্যাটাস হিস্ট্রি ও নোট' : 'Status History & Notes'}
-            </h3>
-            <div className="space-y-2 text-xs divide-y divide-zinc-100 dark:divide-zinc-800">
-              {booking.statusHistory.map((item, idx) => (
-                <div key={idx} className="pt-2 first:pt-0 flex justify-between items-start gap-4">
-                  <div>
-                    <span className="font-bold text-zinc-800 dark:text-zinc-200">
-                      {isBangla ? item.noteBn : item.noteEn}
-                    </span>
-                  </div>
-                  <span className="text-[10px] text-zinc-400 shrink-0">
-                    {new Date(item.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-                  </span>
+          {/* Immutable Chronological Status History Timeline */}
+          <div className="bg-white dark:bg-zinc-900 rounded-2xl border border-zinc-200 dark:border-zinc-800 shadow-xs overflow-hidden">
+            <div className="px-5 py-4 bg-zinc-950 text-white flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800">
+              <div className="flex items-center gap-2.5">
+                <div className="p-1.5 rounded-lg bg-orange-600 text-white">
+                  <History className="w-4 h-4" />
                 </div>
-              ))}
+                <div>
+                  <h3 className="font-black text-xs sm:text-sm tracking-tight text-white">
+                    {isBangla ? 'অপরিবর্তনীয় স্ট্যাটাস হিস্ট্রি টাইমলাইন' : 'Immutable Status History Timeline'}
+                  </h3>
+                  <p className="text-[10px] text-zinc-400">
+                    {isBangla
+                      ? 'প্রতিটি ধাপের পরিবর্তন স্বয়ংক্রিয়ভাবে সংরক্ষিত (সম্পাদনা বা মুছে ফেলা অসম্ভব)'
+                      : 'Chronological append-only audit trail of every lifecycle transition'}
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-zinc-900 border border-orange-500/40 text-orange-400 text-[10px] font-black">
+                  <Lock className="w-3 h-3" />
+                  <span>{isBangla ? 'অপরিবর্তনীয়' : 'Immutable'}</span>
+                </span>
+                <span className="px-2 py-1 rounded-lg bg-zinc-800 text-zinc-300 font-mono text-[10px] font-bold">
+                  {mergedStatusHistory.length}
+                </span>
+              </div>
+            </div>
+
+            <div className="p-5">
+              {mergedStatusHistory.length === 0 ? (
+                <p className="text-xs text-zinc-500 text-center py-4">
+                  {isBangla ? 'কোনো স্ট্যাটাস লগ পাওয়া যায়নি।' : 'No status history recorded yet.'}
+                </p>
+              ) : (
+                <div className="relative pl-6 space-y-4">
+                  <div
+                    className="absolute left-[11px] top-2 bottom-2 w-0.5 bg-gradient-to-b from-zinc-900 via-orange-500 to-zinc-300 dark:from-orange-500 dark:via-orange-600 dark:to-zinc-700"
+                    aria-hidden="true"
+                  />
+
+                  {mergedStatusHistory.map((item, idx) => {
+                    const toSt = item.toStatus || item.status;
+                    const fromSt = item.fromStatus;
+                    const roleLabel = item.actorRole || 'SYSTEM';
+                    const isCancel = toSt === 'CANCELLED';
+                    const isDispute = toSt === 'DISPUTED';
+                    const isDone = toSt === 'COMPLETED';
+                    const isInitial = idx === 0 && !fromSt;
+
+                    const dotClasses = isCancel
+                      ? 'bg-rose-600 text-white ring-rose-500/20'
+                      : isDispute
+                        ? 'bg-zinc-950 text-orange-400 border-2 border-orange-500 ring-orange-500/25'
+                        : isDone
+                          ? 'bg-emerald-600 text-white ring-emerald-500/20'
+                          : isInitial
+                            ? 'bg-zinc-900 dark:bg-white text-white dark:text-zinc-950 ring-zinc-500/20'
+                            : 'bg-orange-600 text-white ring-orange-500/20';
+
+                    const roleBadgeClasses =
+                      roleLabel === 'ADMIN'
+                        ? 'bg-zinc-900 text-orange-400 border border-orange-500/40'
+                        : roleLabel === 'TECHNICIAN'
+                          ? 'bg-orange-600/15 text-orange-700 dark:text-orange-300 border border-orange-500/30'
+                          : roleLabel === 'CUSTOMER'
+                            ? 'bg-stone-200/80 dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 border border-zinc-300 dark:border-zinc-700'
+                            : 'bg-zinc-100 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-400';
+
+                    const parsedDate = new Date(item.timestamp);
+                    const formattedDate = Number.isNaN(parsedDate.getTime())
+                      ? item.timestamp
+                      : parsedDate.toLocaleDateString(isBangla ? 'bn-BD' : 'en-US', {
+                          month: 'short',
+                          day: 'numeric',
+                          year: 'numeric',
+                        });
+                    const formattedTime = Number.isNaN(parsedDate.getTime())
+                      ? ''
+                      : parsedDate.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+
+                    return (
+                      <div key={item.id || `${toSt}-${idx}`} className="relative">
+                        <span
+                          className={`absolute -left-6 top-3 w-6 h-6 rounded-full flex items-center justify-center text-[10px] font-black ring-4 shadow-xs ${dotClasses}`}
+                        >
+                          {idx + 1}
+                        </span>
+
+                        <div
+                          className={`p-3.5 rounded-xl border text-xs space-y-2 transition-colors ${
+                            isDispute
+                              ? 'bg-orange-50/70 dark:bg-zinc-950 border-orange-400 dark:border-orange-600/70'
+                              : isCancel
+                                ? 'bg-rose-50/50 dark:bg-rose-950/20 border-rose-200 dark:border-rose-900/50'
+                                : 'bg-stone-50/90 dark:bg-zinc-800/40 border-zinc-200 dark:border-zinc-800'
+                          }`}
+                        >
+                          {/* Transition Header & Timestamp */}
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="font-mono text-[10px] font-bold px-1.5 py-0.5 rounded bg-zinc-200/80 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300">
+                                {fromSt || 'INIT'}
+                              </span>
+                              <span className="text-orange-600 font-black">→</span>
+                              <span
+                                className={`font-mono text-[10px] font-black px-2 py-0.5 rounded ${
+                                  isCancel
+                                    ? 'bg-rose-600 text-white'
+                                    : isDispute
+                                      ? 'bg-zinc-950 text-orange-400 border border-orange-500/50'
+                                      : isDone
+                                        ? 'bg-emerald-600 text-white'
+                                        : 'bg-orange-600 text-white'
+                                }`}
+                              >
+                                {toSt}
+                              </span>
+                            </div>
+
+                            <div className="flex items-center gap-1.5 text-[10px] font-mono text-zinc-500 dark:text-zinc-400 tabular-nums">
+                              <span>{formattedDate}</span>
+                              {formattedTime && <span>· {formattedTime}</span>}
+                            </div>
+                          </div>
+
+                          {/* Actor Info */}
+                          <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                            <span className={`px-2 py-0.5 rounded-md font-black text-[10px] tracking-wide ${roleBadgeClasses}`}>
+                              {roleLabel}
+                            </span>
+                            {item.actorName && (
+                              <span className="font-bold text-zinc-900 dark:text-zinc-100">
+                                {item.actorName}
+                              </span>
+                            )}
+                            {item.actorId && (
+                              <span className="font-mono text-[10px] text-zinc-400 truncate max-w-[160px]">
+                                ({item.actorId})
+                              </span>
+                            )}
+                          </div>
+
+                          {/* Note & Reason */}
+                          <div className="space-y-1">
+                            <p className="font-semibold text-zinc-800 dark:text-zinc-200 leading-snug">
+                              {isBangla ? item.noteBn : item.noteEn}
+                            </p>
+                            {item.reason &&
+                              item.reason !== item.noteEn &&
+                              item.reason !== item.noteBn && (
+                                <p className="text-[11px] text-zinc-600 dark:text-zinc-300 bg-white dark:bg-zinc-900 px-2.5 py-1.5 rounded-lg border border-zinc-200/80 dark:border-zinc-700/80">
+                                  <strong className="text-orange-600 dark:text-orange-400">
+                                    {isBangla ? 'কারণ:' : 'Reason:'}
+                                  </strong>{' '}
+                                  {item.reason}
+                                </p>
+                              )}
+                            {item.evidenceNotes && (
+                              <p className="text-[11px] italic text-zinc-600 dark:text-zinc-400">
+                                "{item.evidenceNotes}"
+                              </p>
+                            )}
+                          </div>
+
+                          {/* Evidence Photos */}
+                          {item.evidenceUrls && item.evidenceUrls.length > 0 && (
+                            <div className="flex flex-wrap items-center gap-2 pt-1">
+                              <span className="inline-flex items-center gap-1 text-[10px] font-bold text-zinc-500">
+                                <ImageIcon className="w-3 h-3 text-orange-600" />
+                                {isBangla ? 'প্রমাণ:' : 'Evidence:'}
+                              </span>
+                              {item.evidenceUrls.map((url, imgIdx) => (
+                                <button
+                                  key={imgIdx}
+                                  type="button"
+                                  onClick={() => setPreviewImageUrl(url)}
+                                  className="w-11 h-11 rounded-lg overflow-hidden border border-orange-500/40 hover:scale-105 transition-transform cursor-pointer"
+                                >
+                                  <img
+                                    src={url}
+                                    alt={`Evidence ${imgIdx + 1}`}
+                                    className="w-full h-full object-cover"
+                                  />
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           </div>
         </div>
@@ -1028,26 +1389,58 @@ export const BookingDetailPage: React.FC = () => {
               </div>
             )}
 
-            {['REQUESTED', 'ACCEPTED'].includes(booking.status) && (
+            {['REQUESTED', 'ACCEPTED', 'ON_THE_WAY', 'ARRIVED', 'IN_PROGRESS'].includes(booking.status) &&
+              (currentUser?.id === booking.customerId || currentUser?.role === 'CUSTOMER' || currentUser?.role === 'ADMIN') && (
               confirmCancelOpen ? (
-                <div className="p-3 bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-900 rounded-xl text-xs space-y-2">
-                  <p className="font-semibold text-rose-800 dark:text-rose-300">
-                    {isBangla ? 'আপনি কি নিশ্চিত যে বুকিং বাতিল করতে চান?' : 'Are you sure you want to cancel this booking?'}
+                <div className="p-3.5 bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-900 rounded-xl text-xs space-y-2.5">
+                  <p className="font-bold text-rose-800 dark:text-rose-300">
+                    {isBangla ? 'আপনি কি নিশ্চিত যে চলমান বুকিং বাতিল করতে চান?' : 'Are you sure you want to cancel this active booking?'}
                   </p>
+                  <div className="flex flex-wrap gap-1.5">
+                    {[
+                      isBangla ? 'এখন বাসায় থাকা সম্ভব হচ্ছে না' : 'Not available at home now',
+                      isBangla ? 'সময় পরিবর্তন করতে চাই' : 'Need to reschedule',
+                      isBangla ? 'আর প্রয়োজন নেই' : 'No longer needed',
+                    ].map((preset) => (
+                      <button
+                        key={preset}
+                        type="button"
+                        onClick={() => setCancelReason(preset)}
+                        className={`px-2 py-1 rounded-lg border text-[11px] font-semibold cursor-pointer ${
+                          cancelReason === preset
+                            ? 'bg-rose-600 text-white border-rose-600'
+                            : 'bg-white dark:bg-zinc-900 border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300'
+                        }`}
+                      >
+                        {preset}
+                      </button>
+                    ))}
+                  </div>
+                  <input
+                    type="text"
+                    maxLength={250}
+                    value={cancelReason}
+                    onChange={(e) => setCancelReason(e.target.value)}
+                    placeholder={isBangla ? 'বাতিলের কারণ লিখুন (ঐচ্ছিক)...' : 'Cancellation reason (optional)...'}
+                    className="w-full px-2.5 py-1.5 rounded-lg border border-rose-200 dark:border-rose-800 bg-white dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100 text-xs"
+                  />
                   <div className="flex gap-2">
                     <button
                       type="button"
                       onClick={handleCancelBooking}
-                      className="px-3 py-1 bg-rose-600 text-white rounded-lg font-bold"
+                      className="px-3 py-1.5 bg-rose-600 hover:bg-rose-500 text-white rounded-lg font-bold cursor-pointer"
                     >
                       {isBangla ? 'হ্যাঁ, বাতিল করুন' : 'Yes, Cancel'}
                     </button>
                     <button
                       type="button"
-                      onClick={() => setConfirmCancelOpen(false)}
-                      className="px-3 py-1 bg-zinc-200 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-300 rounded-lg"
+                      onClick={() => {
+                        setConfirmCancelOpen(false);
+                        setCancelReason('');
+                      }}
+                      className="px-3 py-1.5 bg-zinc-200 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-300 rounded-lg font-semibold cursor-pointer"
                     >
-                      {isBangla ? 'না' : 'No'}
+                      {isBangla ? 'ফিরে যান' : 'Keep'}
                     </button>
                   </div>
                 </div>
@@ -1055,20 +1448,28 @@ export const BookingDetailPage: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => setConfirmCancelOpen(true)}
-                  className="w-full py-2 text-xs font-semibold rounded-xl text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 transition-colors"
+                  className="w-full py-2.5 text-xs font-bold rounded-xl border border-rose-500/30 bg-rose-500/10 text-rose-600 dark:text-rose-400 hover:bg-rose-500/20 transition-colors flex items-center justify-center gap-1.5 cursor-pointer"
                 >
-                  {isBangla ? 'বুকিং বাতিল করুন' : 'Cancel Booking'}
+                  <XCircle className="w-4 h-4" />
+                  <span>{isBangla ? 'বুকিং বাতিল করুন' : 'Cancel Booking'}</span>
                 </button>
               )
             )}
 
-            <button
-              type="button"
-              onClick={() => setReportModalOpen(true)}
-              className="w-full py-1 text-center text-[11px] text-zinc-400 hover:text-rose-600 transition-colors"
-            >
-              {isBangla ? 'কোনো সমস্যা? অভিযোগ জানান' : 'Facing an issue? Report here'}
-            </button>
+            {!['CANCELLED', 'DISPUTED'].includes(booking.status) && (
+              <button
+                type="button"
+                onClick={() => setReportModalOpen(true)}
+                className="w-full py-2.5 text-xs font-bold rounded-xl border border-zinc-900/20 dark:border-zinc-700 bg-zinc-900 hover:bg-orange-600 dark:bg-zinc-800 dark:hover:bg-orange-600 text-white transition-colors flex items-center justify-center gap-1.5 cursor-pointer"
+              >
+                <ShieldAlert className="w-4 h-4 text-orange-400" />
+                <span>
+                  {isBangla
+                    ? 'বিল বা সার্ভিস নিয়ে বিরোধ / ডিসপুট জানান'
+                    : 'Open Dispute (Billing / Service Issue)'}
+                </span>
+              </button>
+            )}
           </div>
         </div>
       </div>
@@ -1166,6 +1567,29 @@ export const BookingDetailPage: React.FC = () => {
           });
         }}
       />
+
+      {previewImageUrl && (
+        <div
+          className="fixed inset-0 z-[10070] bg-black/80 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => setPreviewImageUrl(null)}
+        >
+          <div className="relative max-w-2xl max-h-[85vh]" onClick={(e) => e.stopPropagation()}>
+            <button
+              type="button"
+              onClick={() => setPreviewImageUrl(null)}
+              className="absolute -top-3 -right-3 p-2 rounded-full bg-zinc-900 text-white border border-zinc-700 hover:bg-orange-600 cursor-pointer shadow-lg"
+              aria-label={isBangla ? 'বন্ধ করুন' : 'Close'}
+            >
+              <X className="w-4 h-4" />
+            </button>
+            <img
+              src={previewImageUrl}
+              alt="Evidence preview"
+              className="max-w-full max-h-[82vh] rounded-2xl border-2 border-orange-500/60 shadow-2xl object-contain bg-zinc-950"
+            />
+          </div>
+        </div>
+      )}
     </div>
   );
 };

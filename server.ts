@@ -298,7 +298,7 @@ if (!isProduction) {
     server: {
       middlewareMode: true,
       allowedHosts: true,
-      hmr: disableHmr ? false : { server },
+      hmr: !disableHmr,
       ws: { server },
     },
     appType: 'spa',

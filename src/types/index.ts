@@ -123,10 +123,20 @@ export interface Technician {
 }
 
 export interface StatusHistoryItem {
+  id?: string;
   status: BookingStatus;
+  fromStatus?: BookingStatus | null;
+  toStatus?: BookingStatus;
+  actorId?: string;
+  actorRole?: UserRole | 'SYSTEM';
+  actorName?: string;
+  reason?: string;
+  evidenceUrls?: string[];
+  evidenceNotes?: string;
   timestamp: string;
   noteEn: string;
   noteBn: string;
+  immutable?: boolean;
 }
 
 export interface Quotation {
@@ -206,6 +216,14 @@ export interface Booking {
   warrantyRequested?: boolean;
   warrantyDays: number;
   reviewed?: boolean;
+  cancelledBy?: UserRole;
+  cancellationReason?: string;
+  cancelledAt?: string;
+  disputedBy?: UserRole;
+  disputeReason?: string;
+  disputeNotes?: string;
+  disputeEvidenceUrls?: string[];
+  disputedAt?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -293,6 +311,8 @@ export interface ReportItem {
   targetRole: UserRole;
   reason: string;
   description: string;
+  evidenceUrls?: string[];
+  previousBookingStatus?: BookingStatus;
   status: DisputeStatus;
   adminResolution?: string;
   createdAt: string;

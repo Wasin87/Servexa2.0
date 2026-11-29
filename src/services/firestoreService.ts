@@ -21,6 +21,7 @@ import {
   ReportItem,
   Review,
   ServiceCategory,
+  StatusHistoryItem,
   Technician,
   User,
   WarrantyClaim
@@ -375,6 +376,60 @@ export async function deleteBookingFromFirestore(bookingId: string): Promise<voi
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, `bookings/${bookingId}`);
   }
+}
+
+/**
+ * Immutable Booking Status History (Append-Only)
+ */
+export async function saveBookingStatusHistoryToFirestore(
+  bookingId: string,
+  entry: StatusHistoryItem
+): Promise<void> {
+  if (!bookingId || !entry.id) return;
+  try {
+    const docData = stripUndefined({
+      id: entry.id,
+      bookingId,
+      status: entry.status,
+      fromStatus: entry.fromStatus ?? undefined,
+      toStatus: entry.toStatus || entry.status,
+      actorId: entry.actorId || 'system',
+      actorRole: entry.actorRole || 'SYSTEM',
+      actorName: entry.actorName || undefined,
+      reason: entry.reason || undefined,
+      evidenceNotes: entry.evidenceNotes || undefined,
+      evidenceUrls: entry.evidenceUrls && entry.evidenceUrls.length > 0 ? entry.evidenceUrls : undefined,
+      noteEn: entry.noteEn,
+      noteBn: entry.noteBn,
+      timestamp: entry.timestamp,
+      immutable: true,
+    });
+    await setDoc(doc(db, 'bookingStatusHistory', entry.id), docData);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `bookingStatusHistory/${entry.id}`);
+  }
+}
+
+export function subscribeToBookingStatusHistory(
+  bookingId: string,
+  onUpdate: (entries: StatusHistoryItem[]) => void
+) {
+  if (!bookingId) return () => {};
+  const q = query(collection(db, 'bookingStatusHistory'), where('bookingId', '==', bookingId));
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const list: StatusHistoryItem[] = [];
+      snapshot.forEach((docSnap) => {
+        list.push(docSnap.data() as StatusHistoryItem);
+      });
+      list.sort((a, b) => new Date(a.timestamp || 0).getTime() - new Date(b.timestamp || 0).getTime());
+      onUpdate(list);
+    },
+    (error) => {
+      handleFirestoreError(error, OperationType.GET, `bookingStatusHistory?bookingId=${bookingId}`);
+    }
+  );
 }
 
 /**

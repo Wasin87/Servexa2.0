@@ -952,6 +952,73 @@ export async function handleLocalFinanceFallback<T>(url: string, options: Reques
     return { booking: body, snapshot: snap } as T;
   }
 
+  if (path.startsWith('/api/bookings/') && path.endsWith('/status') && method === 'PATCH') {
+    const bId = decodeURIComponent(path.replace('/api/bookings/', '').replace('/status', ''));
+    const status = String(body.status || 'CANCELLED');
+    const historyEntry = {
+      id: `hist-${Date.now()}`,
+      status,
+      fromStatus: null,
+      toStatus: status,
+      actorId: session.userId,
+      actorRole: session.role,
+      actorName: session.name,
+      reason: body.reason || body.noteEn || status,
+      evidenceNotes: body.evidenceNotes || '',
+      evidenceUrls: Array.isArray(body.evidenceUrls) ? body.evidenceUrls : [],
+      noteEn: body.noteEn || status,
+      noteBn: body.noteBn || status,
+      timestamp: now,
+      immutable: true,
+    };
+    const key = `servexa_local_hist_${bId}`;
+    try {
+      const prev = JSON.parse(localStorage.getItem(key) || '[]');
+      localStorage.setItem(key, JSON.stringify([...(Array.isArray(prev) ? prev : []), historyEntry]));
+    } catch {
+      // ignore storage errors
+    }
+    return { success: true, status, historyEntry } as T;
+  }
+
+  if (path.startsWith('/api/bookings/') && path.endsWith('/dispute') && method === 'POST') {
+    const bId = decodeURIComponent(path.replace('/api/bookings/', '').replace('/dispute', ''));
+    const historyEntry = {
+      id: `hist-${Date.now()}`,
+      status: 'DISPUTED',
+      fromStatus: null,
+      toStatus: 'DISPUTED',
+      actorId: session.userId,
+      actorRole: session.role,
+      actorName: session.name,
+      reason: body.reason || 'Dispute opened',
+      evidenceNotes: body.evidenceNotes || '',
+      evidenceUrls: Array.isArray(body.evidenceUrls) ? body.evidenceUrls : [],
+      noteEn: `Dispute opened: ${body.reason || ''}`,
+      noteBn: `ডিসপুট দায়ের করা হয়েছে: ${body.reason || ''}`,
+      timestamp: now,
+      immutable: true,
+    };
+    const key = `servexa_local_hist_${bId}`;
+    try {
+      const prev = JSON.parse(localStorage.getItem(key) || '[]');
+      localStorage.setItem(key, JSON.stringify([...(Array.isArray(prev) ? prev : []), historyEntry]));
+    } catch {
+      // ignore storage errors
+    }
+    return { success: true, status: 'DISPUTED', historyEntry } as T;
+  }
+
+  if (path.startsWith('/api/bookings/') && path.endsWith('/status-history') && method === 'GET') {
+    const bId = decodeURIComponent(path.replace('/api/bookings/', '').replace('/status-history', ''));
+    try {
+      const list = JSON.parse(localStorage.getItem(`servexa_local_hist_${bId}`) || '[]');
+      return { history: Array.isArray(list) ? list : [] } as T;
+    } catch {
+      return { history: [] } as T;
+    }
+  }
+
   if (path.startsWith('/api/bookings/') && path.endsWith('/snapshot') && method === 'GET') {
     const bId = decodeURIComponent(path.replace('/api/bookings/', '').replace('/snapshot', ''));
     return {

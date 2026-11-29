@@ -28,7 +28,9 @@ import {
   Eye,
   EyeOff,
   X,
-  Edit3
+  Edit3,
+  XCircle,
+  ShieldAlert
 } from 'lucide-react';
 import { useApp } from '../contexts/AppContext';
 import { useAuth } from '../contexts/AuthContext';
@@ -37,6 +39,7 @@ import { useToast } from '../contexts/ToastContext';
 import { StatusBadge } from '../components/common/StatusBadge';
 import { InvoiceModal } from '../components/common/InvoiceModal';
 import { ChatModal } from '../components/common/ChatModal';
+import { ReportModal } from '../components/common/ReportModal';
 import { DashboardShell, DashboardNavGroup, DashboardKpiItem } from '../components/common/DashboardShell';
 import { ImageUploader } from '../components/common/ImageUploader';
 import { BANGLADESH_DIVISIONS, BANGLADESH_DISTRICTS, getDistrictsByDivision, findDistrict } from '../data/bangladeshLocations';
@@ -65,7 +68,8 @@ export const CustomerDashboard: React.FC = () => {
     submitWarrantyClaim,
     warranties,
     categories,
-    getUnreadChatCount
+    getUnreadChatCount,
+    updateBookingStatus
   } = useApp();
   const { currentUser, updateProfile, updateCredentials } = useAuth();
   const { t, isBangla } = useLanguage();
@@ -86,9 +90,13 @@ export const CustomerDashboard: React.FC = () => {
   };
 
   const [activeTab, setActiveTab] = useState<'bookings' | 'feedback' | 'reminders' | 'favorites' | 'invoices' | 'warranties' | 'profile'>(resolveTabFromLocation);
-  const [bookingFilter, setBookingFilter] = useState<'ALL' | 'ACTIVE' | 'COMPLETED'>('ALL');
+  const [bookingFilter, setBookingFilter] = useState<'ALL' | 'ACTIVE' | 'COMPLETED' | 'DISPUTED' | 'CANCELLED'>('ALL');
   const [selectedInvoice, setSelectedInvoice] = useState<Invoice | null>(null);
   const [chatModalBooking, setChatModalBooking] = useState<Booking | null>(null);
+  const [disputeBooking, setDisputeBooking] = useState<Booking | null>(null);
+  const [cancelTargetBooking, setCancelTargetBooking] = useState<Booking | null>(null);
+  const [cancelReasonPreset, setCancelReasonPreset] = useState<string>('');
+  const [cancelCustomReason, setCancelCustomReason] = useState<string>('');
 
   const showToast = (msg: string, variant: 'success' | 'error' | 'info' = 'success') => {
     showGlobalToast(msg, variant);
@@ -230,12 +238,16 @@ export const CustomerDashboard: React.FC = () => {
   const areasInDistrict = profileDistrict ? activeDistrictObj.areas : [];
 
   const customerBookings = bookings.filter(b => b.customerId === currentUser?.id);
-  const activeBookings = customerBookings.filter(b => !['COMPLETED', 'CANCELLED'].includes(b.status));
+  const activeBookings = customerBookings.filter(b => !['COMPLETED', 'CANCELLED', 'DISPUTED'].includes(b.status));
   const completedBookings = customerBookings.filter(b => b.status === 'COMPLETED');
+  const disputedBookings = customerBookings.filter(b => b.status === 'DISPUTED');
+  const cancelledBookings = customerBookings.filter(b => b.status === 'CANCELLED');
 
   const filteredBookingsList = customerBookings.filter(b => {
-    if (bookingFilter === 'ACTIVE') return !['COMPLETED', 'CANCELLED'].includes(b.status);
+    if (bookingFilter === 'ACTIVE') return !['COMPLETED', 'CANCELLED', 'DISPUTED'].includes(b.status);
     if (bookingFilter === 'COMPLETED') return b.status === 'COMPLETED';
+    if (bookingFilter === 'DISPUTED') return b.status === 'DISPUTED';
+    if (bookingFilter === 'CANCELLED') return b.status === 'CANCELLED';
     return true;
   });
 
@@ -267,6 +279,73 @@ export const CustomerDashboard: React.FC = () => {
     setRemTitle('');
     setShowAddReminder(false);
     showToast(isBangla ? 'নতুন রিমাইন্ডার সংরক্ষিত হয়েছে!' : 'Maintenance reminder saved!');
+  };
+
+  const CANCEL_REASON_OPTIONS = [
+    {
+      bn: 'এখন বাসায় থাকা সম্ভব হচ্ছে না / অন্য জরুরি কাজ পড়েছে',
+      en: 'Not at home right now / urgent work came up',
+    },
+    {
+      bn: 'সময় বা তারিখ পরিবর্তন করতে চাই',
+      en: 'Need to reschedule for another date/time',
+    },
+    {
+      bn: 'সমস্যার সমাধান হয়ে গেছে / আর প্রয়োজন নেই',
+      en: 'Issue already resolved / no longer needed',
+    },
+    {
+      bn: 'ভুলবশত বুকিং হয়ে গেছে',
+      en: 'Booked by mistake',
+    },
+  ];
+
+  const openCancelBookingModal = (booking: Booking) => {
+    setCancelTargetBooking(booking);
+    setCancelReasonPreset(
+      isBangla ? CANCEL_REASON_OPTIONS[0].bn : CANCEL_REASON_OPTIONS[0].en
+    );
+    setCancelCustomReason('');
+  };
+
+  const handleConfirmCancelBooking = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!cancelTargetBooking) return;
+
+    const chosenReason = cancelCustomReason.trim() || cancelReasonPreset.trim() || (
+      isBangla ? 'গ্রাহক কর্তৃক বাতিল করা হয়েছে' : 'Cancelled by customer'
+    );
+
+    const matchedPreset = CANCEL_REASON_OPTIONS.find(
+      (opt) => opt.bn === cancelReasonPreset || opt.en === cancelReasonPreset
+    );
+    const reasonEn = cancelCustomReason.trim()
+      ? cancelCustomReason.trim()
+      : matchedPreset?.en || 'Cancelled by customer';
+    const reasonBn = cancelCustomReason.trim()
+      ? cancelCustomReason.trim()
+      : matchedPreset?.bn || 'গ্রাহক কর্তৃক বাতিল করা হয়েছে';
+
+    updateBookingStatus(
+      cancelTargetBooking.id,
+      'CANCELLED',
+      `Cancelled by customer — ${reasonEn}`,
+      `গ্রাহক বুকিং বাতিল করেছেন — ${reasonBn}`,
+      {
+        cancelledBy: 'CUSTOMER',
+        cancellationReason: chosenReason,
+      }
+    );
+
+    const cancelledNum = cancelTargetBooking.bookingNumber;
+    setCancelTargetBooking(null);
+    setCancelCustomReason('');
+    showToast(
+      isBangla
+        ? `বুকিং #${cancelledNum} সফলভাবে বাতিল করা হয়েছে এবং টেকনিশিয়ানকে জানানো হয়েছে।`
+        : `Booking #${cancelledNum} has been cancelled and the technician has been notified.`,
+      'info'
+    );
   };
 
   const handleReviewSubmit = async (e: React.FormEvent) => {
@@ -767,6 +846,22 @@ export const CustomerDashboard: React.FC = () => {
             >
               {isBangla ? 'সম্পন্ন' : 'Completed'} ({completedBookings.length})
             </button>
+            <button
+              onClick={() => setBookingFilter('DISPUTED')}
+              className={`px-3 py-1.5 rounded-xl font-bold transition-all cursor-pointer ${
+                bookingFilter === 'DISPUTED' ? 'bg-zinc-900 text-orange-400 border border-orange-500/50' : 'bg-stone-100 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-400'
+              }`}
+            >
+              {isBangla ? 'ডিসপুট' : 'Disputed'} ({disputedBookings.length})
+            </button>
+            <button
+              onClick={() => setBookingFilter('CANCELLED')}
+              className={`px-3 py-1.5 rounded-xl font-bold transition-all cursor-pointer ${
+                bookingFilter === 'CANCELLED' ? 'bg-rose-600 text-white' : 'bg-stone-100 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-400'
+              }`}
+            >
+              {isBangla ? 'বাতিলকৃত' : 'Cancelled'} ({cancelledBookings.length})
+            </button>
           </div>
 
           {filteredBookingsList.length === 0 ? (
@@ -789,11 +884,19 @@ export const CustomerDashboard: React.FC = () => {
             <div className="space-y-3 sm:space-y-4">
               {filteredBookingsList.map((booking) => {
                 const isCompleted = booking.status === 'COMPLETED';
+                const isCancelled = booking.status === 'CANCELLED';
+                const isDisputed = booking.status === 'DISPUTED';
+                const isCancellable = ['REQUESTED', 'ACCEPTED', 'ON_THE_WAY', 'ARRIVED', 'IN_PROGRESS'].includes(booking.status);
+                const canOpenDispute = !isCancelled && !isDisputed;
 
                 return (
                   <div
                     key={booking.id}
-                    className="p-3.5 sm:p-5 bg-white dark:bg-zinc-900 rounded-2xl sm:rounded-3xl border border-zinc-200 dark:border-zinc-800 shadow-xs space-y-3 sm:space-y-4 transition-all hover:border-orange-500/40"
+                    className={`p-3.5 sm:p-5 bg-white dark:bg-zinc-900 rounded-2xl sm:rounded-3xl border shadow-xs space-y-3 sm:space-y-4 transition-all ${
+                      isCancelled
+                        ? 'border-rose-200/80 dark:border-rose-900/40 opacity-90'
+                        : 'border-zinc-200 dark:border-zinc-800 hover:border-orange-500/40'
+                    }`}
                   >
                     <div className="flex flex-col sm:flex-row justify-between sm:items-center gap-2 pb-3 border-b border-zinc-100 dark:border-zinc-800">
                       <div className="flex items-center gap-3">
@@ -921,7 +1024,28 @@ export const CustomerDashboard: React.FC = () => {
                         })()}
                       </div>
 
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        {isCancellable && (
+                          <button
+                            type="button"
+                            onClick={() => openCancelBookingModal(booking)}
+                            className="px-3 py-1.5 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-600 dark:text-rose-400 font-bold hover:bg-rose-500/20 transition-colors flex items-center gap-1.5 cursor-pointer"
+                          >
+                            <XCircle className="w-3.5 h-3.5" />
+                            <span>{isBangla ? 'বুকিং বাতিল করুন' : 'Cancel Booking'}</span>
+                          </button>
+                        )}
+
+                        {isCancelled && (
+                          <Link
+                            to={`/book?techId=${booking.technicianId}&categoryId=${booking.categoryId}`}
+                            className="px-3 py-1.5 rounded-xl bg-orange-500/10 border border-orange-500/30 text-orange-600 dark:text-orange-400 font-bold hover:bg-orange-500/20 transition-colors flex items-center gap-1.5"
+                          >
+                            <RotateCcw className="w-3.5 h-3.5" />
+                            <span>{isBangla ? 'পুনরায় বুক করুন' : 'Book Again'}</span>
+                          </Link>
+                        )}
+
                         {booking.invoice && (
                           <button
                             onClick={() => setSelectedInvoice(booking.invoice!)}
@@ -980,8 +1104,47 @@ export const CustomerDashboard: React.FC = () => {
                             <span>{isBangla ? 'ওয়ারেন্টি ক্লেইম' : 'Claim Warranty'}</span>
                           </button>
                         )}
+
+                        {canOpenDispute && (
+                          <button
+                            type="button"
+                            onClick={() => setDisputeBooking(booking)}
+                            className="px-3 py-1.5 rounded-xl bg-zinc-900 hover:bg-orange-600 dark:bg-zinc-800 dark:hover:bg-orange-600 text-white font-bold transition-colors flex items-center gap-1.5 cursor-pointer"
+                          >
+                            <ShieldAlert className="w-3.5 h-3.5 text-orange-400" />
+                            <span>{isBangla ? 'ডিসপুট জানান' : 'Raise Dispute'}</span>
+                          </button>
+                        )}
                       </div>
                     </div>
+
+                    {isCancelled && booking.cancellationReason && (
+                      <div className="px-3 py-2 rounded-xl bg-rose-50/70 dark:bg-rose-950/25 border border-rose-200/80 dark:border-rose-900/40 text-[11px] text-rose-700 dark:text-rose-300 flex items-start gap-2">
+                        <XCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                        <span>
+                          <strong className="font-bold">{isBangla ? 'বাতিলের কারণ:' : 'Cancellation Reason:'}</strong>{' '}
+                          {booking.cancellationReason}
+                        </span>
+                      </div>
+                    )}
+
+                    {isDisputed && (
+                      <div className="px-3 py-2 rounded-xl bg-zinc-950 text-white border border-orange-500/60 text-[11px] flex items-start justify-between gap-2">
+                        <div className="flex items-start gap-2">
+                          <ShieldAlert className="w-3.5 h-3.5 text-orange-400 shrink-0 mt-0.5" />
+                          <span>
+                            <strong className="text-orange-400 font-bold">{isBangla ? 'ডিসপুট চলমান:' : 'Active Dispute:'}</strong>{' '}
+                            {booking.disputeReason || (isBangla ? 'অ্যাডমিন পর্যালোচনা করছেন' : 'Under admin review')}
+                          </span>
+                        </div>
+                        <Link
+                          to={`/booking/${booking.id}`}
+                          className="text-orange-400 font-bold hover:underline shrink-0"
+                        >
+                          {isBangla ? 'টাইমলাইন' : 'Timeline'}
+                        </Link>
+                      </div>
+                    )}
                   </div>
                 );
               })}
@@ -1983,6 +2146,124 @@ export const CustomerDashboard: React.FC = () => {
           booking={chatModalBooking}
           isOpen={!!chatModalBooking}
           onClose={() => setChatModalBooking(null)}
+        />
+      )}
+
+      {/* Cancel Active Booking Modal */}
+      {cancelTargetBooking && (
+        <div className="fixed inset-0 z-[10050] bg-black/60 backdrop-blur-xs flex items-center justify-center p-2.5 sm:p-4">
+          <div className="w-full max-w-lg max-h-[88vh] flex flex-col overflow-hidden bg-white dark:bg-zinc-900 rounded-2xl sm:rounded-3xl border border-zinc-200 dark:border-zinc-800 shadow-2xl animate-in fade-in">
+            <div className="shrink-0 flex items-center justify-between px-4 sm:px-6 py-3.5 border-b border-zinc-100 dark:border-zinc-800">
+              <h3 className="font-black text-sm text-zinc-900 dark:text-white flex items-center gap-2">
+                <XCircle className="w-4 h-4 text-rose-600" />
+                <span>{isBangla ? 'চলমান বুকিং বাতিল করুন' : 'Cancel Active Booking'}</span>
+              </h3>
+              <button
+                type="button"
+                onClick={() => setCancelTargetBooking(null)}
+                className="p-1.5 rounded-xl text-zinc-500 hover:text-zinc-800 dark:hover:text-white hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleConfirmCancelBooking} className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-4 text-xs">
+              <div className="p-3.5 rounded-2xl bg-stone-50 dark:bg-zinc-800/70 border border-zinc-200 dark:border-zinc-700/60 flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <span className="font-mono text-[11px] font-bold text-orange-600 dark:text-orange-400">
+                    #{cancelTargetBooking.bookingNumber}
+                  </span>
+                  <div className="font-black text-sm text-zinc-900 dark:text-white truncate">
+                    {isBangla ? cancelTargetBooking.serviceNameBn : cancelTargetBooking.serviceNameEn}
+                  </div>
+                  <div className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate">
+                    {isBangla ? 'টেকনিশিয়ান:' : 'Technician:'} {cancelTargetBooking.technicianName} · {cancelTargetBooking.date}
+                  </div>
+                </div>
+                <StatusBadge status={cancelTargetBooking.status} className="shrink-0" />
+              </div>
+
+              {['ON_THE_WAY', 'ARRIVED', 'IN_PROGRESS'].includes(cancelTargetBooking.status) && (
+                <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-300/60 dark:border-amber-800 text-amber-800 dark:text-amber-300 flex items-start gap-2 text-[11px]">
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600" />
+                  <span>
+                    {isBangla
+                      ? 'টেকনিশিয়ান ইতিমধ্যে রওনা হয়েছেন অথবা কাজের পর্যায়ে আছেন। বাতিল করলে টেকনিশিয়ানের কাছে সাথে সাথে নোটিফিকেশন চলে যাবে।'
+                      : 'The technician is already en route or on site. Cancelling will notify them immediately.'}
+                  </span>
+                </div>
+              )}
+
+              <div className="space-y-2">
+                <label className="font-bold block text-zinc-700 dark:text-zinc-300">
+                  {isBangla ? 'বাতিল করার কারণ নির্বাচন করুন:' : 'Select cancellation reason:'}
+                </label>
+                <div className="grid grid-cols-1 gap-2">
+                  {CANCEL_REASON_OPTIONS.map((opt) => {
+                    const label = isBangla ? opt.bn : opt.en;
+                    const selected = cancelReasonPreset === opt.bn || cancelReasonPreset === opt.en;
+                    return (
+                      <button
+                        key={opt.en}
+                        type="button"
+                        onClick={() => setCancelReasonPreset(label)}
+                        className={`text-left px-3.5 py-2.5 rounded-xl border font-semibold transition-all cursor-pointer ${
+                          selected
+                            ? 'bg-rose-50 dark:bg-rose-950/40 border-rose-500 text-rose-700 dark:text-rose-300'
+                            : 'bg-stone-50 dark:bg-zinc-800/60 border-zinc-200 dark:border-zinc-700 text-zinc-700 dark:text-zinc-300 hover:border-rose-300'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div>
+                <label className="font-bold block mb-1.5 text-zinc-700 dark:text-zinc-300">
+                  {isBangla ? 'অতিরিক্ত মন্তব্য (ঐচ্ছিক):' : 'Additional Note (Optional):'}
+                </label>
+                <textarea
+                  rows={2}
+                  maxLength={300}
+                  value={cancelCustomReason}
+                  onChange={(e) => setCancelCustomReason(e.target.value)}
+                  placeholder={
+                    isBangla
+                      ? 'যেমন: জরুরি কাজে বাইরে যেতে হচ্ছে, আজ বাসায় থাকতে পারবো না...'
+                      : 'e.g. Stepping out for urgent work, not available at home today...'
+                  }
+                  className="w-full p-2.5 rounded-xl border border-zinc-200 dark:border-zinc-700 bg-stone-50 dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100"
+                />
+              </div>
+
+              <div className="flex justify-end gap-2 pt-2 border-t border-zinc-100 dark:border-zinc-800">
+                <button
+                  type="button"
+                  onClick={() => setCancelTargetBooking(null)}
+                  className="px-4 py-2 rounded-xl border border-zinc-300 dark:border-zinc-700 text-zinc-700 dark:text-zinc-300 font-bold text-xs hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+                >
+                  {isBangla ? 'ফিরে যান' : 'Keep Booking'}
+                </button>
+                <button
+                  type="submit"
+                  className="px-5 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-bold text-xs shadow-md flex items-center gap-1.5 cursor-pointer"
+                >
+                  <XCircle className="w-3.5 h-3.5" />
+                  <span>{isBangla ? 'হ্যাঁ, বুকিং বাতিল করুন' : 'Confirm Cancellation'}</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {disputeBooking && (
+        <ReportModal
+          booking={disputeBooking}
+          isOpen={!!disputeBooking}
+          onClose={() => setDisputeBooking(null)}
         />
       )}
       </DashboardShell>

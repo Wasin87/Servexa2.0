@@ -109,6 +109,13 @@
         "paymentStatus": { "type": "string", "maxLength": 30 },
         "paymentMethod": { "type": "string", "maxLength": 30 },
         "warrantyDays": { "type": "number" },
+        "cancelledBy": { "type": "string", "maxLength": 30 },
+        "cancellationReason": { "type": "string", "maxLength": 400 },
+        "cancelledAt": { "type": "string", "maxLength": 50 },
+        "disputedBy": { "type": "string", "maxLength": 30 },
+        "disputeReason": { "type": "string", "maxLength": 250 },
+        "disputeNotes": { "type": "string", "maxLength": 1500 },
+        "disputedAt": { "type": "string", "maxLength": 50 },
         "createdAt": { "type": "string", "maxLength": 50 }
       },
       "required": ["id", "bookingNumber", "customerId", "technicianId", "status"]
@@ -202,6 +209,7 @@
         "reason": { "type": "string", "maxLength": 200 },
         "description": { "type": "string", "maxLength": 1000 },
         "status": { "type": "string", "maxLength": 30 },
+        "previousBookingStatus": { "type": "string", "maxLength": 30 },
         "adminResolution": { "type": "string", "maxLength": 1000 },
         "createdAt": { "type": "string", "maxLength": 50 }
       },
@@ -398,6 +406,28 @@
         "createdAt": { "type": "string", "maxLength": 50 }
       },
       "required": ["id", "actorId", "actionType", "createdAt"]
+    },
+    "BookingStatusHistory": {
+      "title": "BookingStatusHistory",
+      "description": "Immutable append-only booking status transition log",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "bookingId": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "maxLength": 30 },
+        "fromStatus": { "type": "string", "maxLength": 30 },
+        "toStatus": { "type": "string", "maxLength": 30 },
+        "actorId": { "type": "string", "maxLength": 128 },
+        "actorRole": { "type": "string", "maxLength": 30 },
+        "actorName": { "type": "string", "maxLength": 150 },
+        "reason": { "type": "string", "maxLength": 500 },
+        "evidenceNotes": { "type": "string", "maxLength": 1500 },
+        "noteEn": { "type": "string", "maxLength": 600 },
+        "noteBn": { "type": "string", "maxLength": 600 },
+        "timestamp": { "type": "string", "maxLength": 50 },
+        "immutable": { "type": "boolean" }
+      },
+      "required": ["id", "bookingId", "toStatus", "actorId", "actorRole", "timestamp"]
     }
   },
   "firestore": {
@@ -488,6 +518,10 @@
     "/auditLogs/{logId}": {
       "schema": "AdminAuditLog",
       "description": "Admin rule and governance audit logs"
+    },
+    "/bookingStatusHistory/{entryId}": {
+      "schema": "BookingStatusHistory",
+      "description": "Immutable append-only booking status transition timeline"
     }
   }
 }

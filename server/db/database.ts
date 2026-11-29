@@ -839,6 +839,35 @@ function initializeSchema(db: Database.Database): void {
     CREATE INDEX IF NOT EXISTS idx_bookings_tech ON bookings(technician_id);
     CREATE INDEX IF NOT EXISTS idx_bookings_cust ON bookings(customer_id);
 
+    CREATE TABLE IF NOT EXISTS status_history (
+      id TEXT PRIMARY KEY,
+      booking_id TEXT NOT NULL,
+      from_status TEXT,
+      to_status TEXT NOT NULL,
+      actor_id TEXT NOT NULL,
+      actor_role TEXT NOT NULL,
+      actor_name TEXT DEFAULT '',
+      reason TEXT DEFAULT '',
+      evidence_notes TEXT DEFAULT '',
+      evidence_json TEXT DEFAULT '[]',
+      note_en TEXT NOT NULL DEFAULT '',
+      note_bn TEXT NOT NULL DEFAULT '',
+      timestamp TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_status_history_booking ON status_history(booking_id, timestamp);
+
+    CREATE TRIGGER IF NOT EXISTS trg_status_history_no_update
+    BEFORE UPDATE ON status_history
+    BEGIN
+      SELECT RAISE(ABORT, 'status_history entries are immutable and cannot be edited');
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS trg_status_history_no_delete
+    BEFORE DELETE ON status_history
+    BEGIN
+      SELECT RAISE(ABORT, 'status_history entries are immutable and cannot be deleted');
+    END;
+
     CREATE TABLE IF NOT EXISTS booking_price_snapshots (
       id TEXT PRIMARY KEY,
       booking_id TEXT NOT NULL UNIQUE REFERENCES bookings(id) ON DELETE CASCADE,

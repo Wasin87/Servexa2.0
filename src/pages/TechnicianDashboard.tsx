@@ -54,7 +54,9 @@ import {
   Wifi,
   Tv,
   Search,
-  Filter
+  Filter,
+  ShieldAlert,
+  History
 } from 'lucide-react';
 import { useApp } from '../contexts/AppContext';
 import { useAuth } from '../contexts/AuthContext';
@@ -63,6 +65,7 @@ import { useToast } from '../contexts/ToastContext';
 import { StatusBadge } from '../components/common/StatusBadge';
 import { DashboardShell, DashboardNavGroup, DashboardNavItem, DashboardKpiItem } from '../components/common/DashboardShell';
 import { InvoiceModal } from '../components/common/InvoiceModal';
+import { ReportModal } from '../components/common/ReportModal';
 import { ChatModal } from '../components/common/ChatModal';
 import { ImageUploader } from '../components/common/ImageUploader';
 import { TechnicianRouteMap } from '../components/map/TechnicianRouteMap';
@@ -379,6 +382,8 @@ export const TechnicianDashboard: React.FC = () => {
   const pendingRequests = techBookings.filter(b => b.status === 'REQUESTED');
   const activeJobs = techBookings.filter(b => ['ACCEPTED', 'ON_THE_WAY', 'ARRIVED', 'IN_PROGRESS'].includes(b.status));
   const completedJobs = techBookings.filter(b => b.status === 'COMPLETED');
+  const disputedJobs = techBookings.filter(b => b.status === 'DISPUTED');
+  const [disputeJobModal, setDisputeJobModal] = useState<Booking | null>(null);
 
   // Admin-approved Warranty Claims strictly assigned to this technician
   const techWarranties = currentTech
@@ -1651,7 +1656,18 @@ export const TechnicianDashboard: React.FC = () => {
 
                     <div className="flex items-center gap-2 ml-auto">
                       <button
-                        onClick={() => updateBookingStatus(req.id, 'CANCELLED', 'Technician unavailable', 'মিস্ত্রি ব্যস্ত থাকার কারণে বাতিল')}
+                        onClick={() =>
+                          updateBookingStatus(
+                            req.id,
+                            'CANCELLED',
+                            'Technician unavailable / declined request',
+                            'মিস্ত্রি ব্যস্ত থাকার কারণে বাতিল করেছেন',
+                            {
+                              cancelledBy: 'TECHNICIAN',
+                              cancellationReason: 'Technician unavailable / declined request',
+                            }
+                          )
+                        }
                         className="px-4 py-2.5 rounded-xl border border-zinc-300 dark:border-zinc-700 text-zinc-700 dark:text-zinc-300 font-bold text-xs hover:bg-zinc-100 cursor-pointer"
                       >
                         {isBangla ? 'বাতিল করুন' : 'Decline'}
@@ -2189,9 +2205,40 @@ export const TechnicianDashboard: React.FC = () => {
         </div>
       )}
 
-      {/* TAB 3: COMPLETED JOBS */}
+      {/* TAB 3: COMPLETED & DISPUTED JOBS */}
       {activeTab === 'completed' && (
         <div className="space-y-4">
+          {disputedJobs.length > 0 && (
+            <div className="p-4 rounded-2xl bg-zinc-950 text-white border-2 border-orange-500 space-y-2">
+              <div className="flex items-center gap-2 text-xs font-black text-orange-400">
+                <ShieldAlert className="w-4 h-4" />
+                <span>
+                  {isBangla
+                    ? `ডিসপুট পর্যালোচনাধীন কাজ (${disputedJobs.length}টি)`
+                    : `Bookings Under Dispute Review (${disputedJobs.length})`}
+                </span>
+              </div>
+              <div className="space-y-2">
+                {disputedJobs.map((dj) => (
+                  <div key={dj.id} className="p-3 rounded-xl bg-zinc-900 border border-zinc-800 flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div>
+                      <span className="font-mono font-bold text-orange-400 mr-2">#{dj.bookingNumber}</span>
+                      <span className="font-bold">{isBangla ? dj.serviceNameBn : dj.serviceNameEn}</span>
+                      <span className="text-zinc-400 ml-2">· {dj.disputeReason || (isBangla ? 'পর্যালোচনাধীন' : 'Under review')}</span>
+                    </div>
+                    <Link
+                      to={`/booking/${dj.id}`}
+                      className="px-3 py-1.5 rounded-lg bg-orange-600 hover:bg-orange-500 text-white font-bold text-[11px] inline-flex items-center gap-1"
+                    >
+                      <History className="w-3.5 h-3.5" />
+                      <span>{isBangla ? 'টাইমলাইন দেখুন' : 'View Timeline'}</span>
+                    </Link>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
           <div className="flex items-center justify-between">
             <h3 className="text-base font-black text-zinc-900 dark:text-white">
               {isBangla ? 'সম্পন্ন হওয়া কাজের বিবরণ ও ইনভয়েস' : 'Completed Jobs History'}
@@ -2218,8 +2265,8 @@ export const TechnicianDashboard: React.FC = () => {
                     </p>
                   </div>
 
-                  <div className="flex items-center justify-between sm:justify-end gap-4">
-                    <div className="text-right">
+                  <div className="flex flex-wrap items-center justify-between sm:justify-end gap-2.5">
+                    <div className="text-right mr-1">
                       <div className="text-sm font-black text-emerald-600 dark:text-emerald-400">
                         ৳{job.finalTotal || job.estimatedTotalMax}
                       </div>
@@ -2227,6 +2274,23 @@ export const TechnicianDashboard: React.FC = () => {
                         {isBangla ? 'আদায়কৃত মোট' : 'Total Collected'}
                       </div>
                     </div>
+
+                    <Link
+                      to={`/booking/${job.id}`}
+                      className="px-3 py-1.5 rounded-xl bg-stone-100 dark:bg-zinc-800 text-zinc-800 dark:text-zinc-200 text-xs font-bold hover:bg-orange-500/15 hover:text-orange-600 inline-flex items-center gap-1"
+                    >
+                      <History className="w-3.5 h-3.5" />
+                      <span>{isBangla ? 'টাইমলাইন' : 'Timeline'}</span>
+                    </Link>
+
+                    <button
+                      type="button"
+                      onClick={() => setDisputeJobModal(job)}
+                      className="px-3 py-1.5 rounded-xl bg-zinc-900 hover:bg-orange-600 text-white text-xs font-bold inline-flex items-center gap-1 cursor-pointer"
+                    >
+                      <ShieldAlert className="w-3.5 h-3.5 text-orange-400" />
+                      <span>{isBangla ? 'ডিসপুট' : 'Dispute'}</span>
+                    </button>
 
                     {job.invoice && (
                       <button
@@ -3359,6 +3423,14 @@ export const TechnicianDashboard: React.FC = () => {
             />
           </div>
         </div>
+      )}
+
+      {disputeJobModal && (
+        <ReportModal
+          booking={disputeJobModal}
+          isOpen={!!disputeJobModal}
+          onClose={() => setDisputeJobModal(null)}
+        />
       )}
       </DashboardShell>
     </>
