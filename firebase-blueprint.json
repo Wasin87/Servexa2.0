@@ -475,7 +475,10 @@
       "schema": "FinanceTransaction",
       "description": "Real-time online banking and MFS escrow transactions"
     },
-,
+    "/walletLedger/{entryId}": {
+      "schema": "WalletLedgerEntry",
+      "description": "Real-time technician wallet ledger entries"
+    },
     "/withdrawals/{withdrawalId}": {
       "schema": "WithdrawalRequest",
       "description": "Real-time technician withdrawal requests"
