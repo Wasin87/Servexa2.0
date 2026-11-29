@@ -115,12 +115,7 @@ service cloud.firestore {
       allow delete: if isValidId(collectionId);
     }
 
-    match /favorites/{favoriteId} {
-      allow read: if true;
-      allow create, update: if isValidId(favoriteId)
-        && request.resource.data.keys().hasAll(['id', 'userId', 'technicianId']);
-      allow delete: if isValidId(favoriteId);
-    }
+
 
     match /platformConfig/{configId} {
       allow read: if true;
