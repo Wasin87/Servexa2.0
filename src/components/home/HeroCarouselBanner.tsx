@@ -7,6 +7,7 @@ import {
   heroLightBanner,
   serviceAcElectricalBanner,
   servicePlumbingHomeBanner,
+  catCctvSecurityBanner,
 } from '../../assets/serviceBanners';
 
 interface CarouselSlide {
@@ -95,7 +96,7 @@ const CAROUSEL_SLIDES: CarouselSlide[] = [
     ctaTextEn: 'Security Setup',
     ctaLink: '/book?category=cctv_installation',
     bgGradient: 'from-slate-950 via-zinc-900 to-indigo-950',
-    image: heroDarkBanner,
+    image: catCctvSecurityBanner,
     tag: 'অ্যাডভান্সড সেটআপ'
   },
   {

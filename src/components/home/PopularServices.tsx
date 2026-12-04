@@ -5,14 +5,18 @@ import {
   Droplets,
   Wind,
   Refrigerator,
+  Snowflake,
+  RefreshCw,
   Disc,
   Tv,
   Laptop,
+  Monitor,
   Smartphone,
   Paintbrush,
   Hammer,
   Grid,
   Sparkles,
+  ShieldCheck,
   Cpu,
   Key,
   BatteryCharging,
@@ -26,8 +30,7 @@ import {
 } from 'lucide-react';
 import { useApp } from '../../contexts/AppContext';
 import { useLanguage } from '../../contexts/LanguageContext';
-import { CATEGORY_BANNERS } from '../../pages/ServicesPage';
-import { serviceAcElectricalBanner } from '../../assets/serviceBanners';
+import { CategoryBannerMedia } from '../common/CategoryBannerMedia';
 import { toBengaliNumber } from '../../utils/geoUtils';
 
 const iconMap: Record<string, React.ElementType> = {
@@ -35,26 +38,29 @@ const iconMap: Record<string, React.ElementType> = {
   Droplets,
   Wind,
   Refrigerator,
+  Snowflake,
+  RefreshCw,
   Disc,
   Tv,
   Laptop,
+  Monitor,
   Smartphone,
   Paintbrush,
   Hammer,
   Grid,
   Sparkles,
+  ShieldCheck,
   Cpu,
   Key,
   BatteryCharging,
   Camera,
   Wifi,
   Wrench,
+  Tool: Wrench,
   Trees,
   Truck,
   Settings
 };
-
-const DEFAULT_BANNER = serviceAcElectricalBanner;
 
 export const PopularServices: React.FC = () => {
   const { categories, technicians } = useApp();
@@ -83,16 +89,19 @@ export const PopularServices: React.FC = () => {
           to="/services"
           className="inline-flex items-center gap-1.5 text-xs font-bold text-orange-600 dark:text-orange-400 hover:text-orange-700 transition-colors shrink-0"
         >
-          <span>{isBangla ? 'সকল ২১টি সার্ভিস দেখুন' : 'View all 21 services'}</span>
+          <span>
+            {isBangla
+              ? `সকল ${toBengaliNumber(categories.length)}টি সার্ভিস দেখুন`
+              : `View all ${categories.length} services`}
+          </span>
           <ArrowRight className="w-4 h-4" />
         </Link>
       </div>
 
-      {/* Grid of Categories - Same Professional Banner Cards as Services Page */}
+      {/* Grid of Categories - Dedicated Category-Matched Photography & Artwork */}
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3 sm:gap-6">
         {categories.slice(0, 8).map((cat) => {
           const IconComponent = iconMap[cat.icon];
-          const bannerUrl = CATEGORY_BANNERS[cat.id] || DEFAULT_BANNER;
           const liveProCount = technicians.filter(
             (tech) =>
               !tech.isBlocked &&
@@ -112,11 +121,9 @@ export const PopularServices: React.FC = () => {
             >
               {/* Professional Category Banner Section */}
               <div className="relative w-full h-28 sm:h-36 overflow-hidden bg-zinc-100 dark:bg-zinc-800 shrink-0">
-                <img
-                  src={bannerUrl}
-                  alt={cat.nameEn}
+                <CategoryBannerMedia
+                  category={cat}
                   className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
-                  loading="lazy"
                 />
                 {/* Subtle Gradient Scrim on Top of Banner */}
                 <div className="absolute inset-0 bg-gradient-to-t from-black/75 via-black/25 to-transparent" />

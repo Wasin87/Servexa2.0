@@ -1,6 +1,9 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import { Link } from 'react-router-dom';
 import {
+  Snowflake,
+  RefreshCw,
+  Monitor,
   Search,
   ArrowRight,
   Zap,
@@ -33,43 +36,17 @@ import { useApp } from '../contexts/AppContext';
 import { useLanguage } from '../contexts/LanguageContext';
 import { toBengaliNumber } from '../utils/geoUtils';
 import {
-  heroDarkBanner,
-  heroLightBanner,
-  serviceAcElectricalBanner,
-  servicePlumbingHomeBanner,
-} from '../assets/serviceBanners';
+  CategoryBannerMedia,
+  PHOTO_CATEGORY_BANNERS,
+} from '../components/common/CategoryBannerMedia';
 
 const iconMap: Record<string, React.ElementType> = {
-  Zap, Droplets, Wind, Refrigerator, Disc, Tv, Laptop, Smartphone,
+  Zap, Droplets, Wind, Refrigerator, Snowflake, RefreshCw, Disc, Tv, Laptop, Monitor, Smartphone,
   Paintbrush, Hammer, Grid, Sparkles, Cpu, Key, BatteryCharging,
-  Camera, Wifi, Wrench, Trees, Truck, Settings
+  Camera, Wifi, Wrench, Tool: Wrench, Trees, Truck, Settings, ShieldCheck
 };
 
-export const CATEGORY_BANNERS: Record<string, string> = {
-  electrical: heroDarkBanner,
-  plumbing: servicePlumbingHomeBanner,
-  ac_repair: serviceAcElectricalBanner,
-  refrigerator: serviceAcElectricalBanner,
-  washing_machine: servicePlumbingHomeBanner,
-  tv_repair: heroLightBanner,
-  computer_repair: heroDarkBanner,
-  mobile_repair: heroDarkBanner,
-  painting: heroLightBanner,
-  carpentry: heroLightBanner,
-  masonry: servicePlumbingHomeBanner,
-  home_cleaning: heroLightBanner,
-  appliance_repair: serviceAcElectricalBanner,
-  locksmith: heroDarkBanner,
-  generator_service: heroDarkBanner,
-  cctv_installation: heroDarkBanner,
-  internet_wifi: heroLightBanner,
-  mechanic: servicePlumbingHomeBanner,
-  gardening: heroLightBanner,
-  moving_transport: heroLightBanner,
-  other_services: serviceAcElectricalBanner,
-};
-
-const DEFAULT_BANNER = serviceAcElectricalBanner;
+export const CATEGORY_BANNERS: Record<string, string> = PHOTO_CATEGORY_BANNERS;
 
 export const ServicesPage: React.FC = () => {
   const { categories, technicians } = useApp();
@@ -219,7 +196,6 @@ export const ServicesPage: React.FC = () => {
         <div className="grid grid-cols-3 md:grid-cols-4 gap-2 sm:gap-5">
           {paginatedCategories.map((cat) => {
             const Icon = iconMap[cat.icon];
-            const bannerUrl = CATEGORY_BANNERS[cat.id] || DEFAULT_BANNER;
             const liveProCount = technicians.filter(
               (tech) =>
                 !tech.isBlocked &&
@@ -238,11 +214,9 @@ export const ServicesPage: React.FC = () => {
               >
                 {/* Professional Category Banner Section */}
                 <div className="relative w-full h-20 sm:h-36 overflow-hidden bg-zinc-100 dark:bg-zinc-800 shrink-0">
-                  <img
-                    src={bannerUrl}
-                    alt={cat.nameEn}
+                  <CategoryBannerMedia
+                    category={cat}
                     className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
-                    loading="lazy"
                   />
                   {/* Subtle Gradient Scrim on Top of Banner */}
                   <div className="absolute inset-0 bg-gradient-to-t from-black/70 via-black/20 to-transparent" />
