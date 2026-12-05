@@ -439,7 +439,7 @@ servexa/
 ### 1. Clone the repository
 
 ```bash
-git clone https://github.com/your-username/servexa.git
+https://github.com/Wasin87/Servexa2.0.git
 ```
 
 ### 2. Navigate to the project
